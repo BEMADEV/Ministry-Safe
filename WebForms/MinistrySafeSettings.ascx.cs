@@ -335,12 +335,12 @@ namespace RockWeb.Plugins.com_bemaservices.MinistrySafe
         {
             using ( var rockContext = new RockContext() )
             {
-                var packageType = new DefinedTypeService( rockContext ).Get( Rock.SystemGuid.DefinedType.BACKGROUND_CHECK_TYPES.AsGuid() );
-                if(packageType != null )
+                var backgroundCheckProgram = new StepProgramService( rockContext ).Get( MinistrySafeSystemGuid.MINISTRYSAFE_BACKGROUNDCHECK_PROGRAM.AsGuid() );
+                if ( backgroundCheckProgram != null )
                 {
-                    var packages = packageType.DefinedValues
-                    .Where( v => v.ForeignId == 4 && v.IsActive )
-                    .Select( v => v.Value.Substring( MinistrySafeConstants.MINISTRYSAFE_TYPENAME_PREFIX.Length ) )
+                    var packages = backgroundCheckProgram.StepTypes
+                    .Where( v => v.IsActive )
+                    .Select( v => v.Name )
                     .ToList();
 
                     lPackages.Text = packages.AsDelimited( "<br/>" );
@@ -369,12 +369,12 @@ namespace RockWeb.Plugins.com_bemaservices.MinistrySafe
         {
             using ( var rockContext = new RockContext() )
             {
-                var surveyType = new DefinedTypeService( rockContext ).Get( MinistrySafeSystemGuid.MINISTRYSAFE_SURVEY_TYPES.AsGuid() );
-                if ( surveyType != null )
+                var trainingProgram = new StepProgramService( rockContext ).Get( MinistrySafeSystemGuid.MINISTRYSAFE_TRAINING_PROGRAM.AsGuid() );
+                if ( trainingProgram != null )
                 {
-                    var surveyTypes = surveyType.DefinedValues
+                    var surveyTypes = trainingProgram.StepTypes
                     .Where( v => v.IsActive )
-                    .Select( v => v.Value )
+                    .Select( v => v.Name )
                     .ToList();
 
                     lSurveyTypes.Text = surveyTypes.AsDelimited( "<br/>" );

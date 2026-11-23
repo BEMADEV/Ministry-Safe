@@ -908,6 +908,10 @@ namespace com.bemaservices.MinistrySafe
                     return false;
                 }
 
+                var stepEntityTypeId = EntityTypeCache.Get( typeof( Step ) ).Id;
+                var statusType = DefinedTypeCache.Get( MinistrySafeSystemGuid.MINISTRYSAFE_BACKGROUNDCHECK_STATUS_TYPE.AsGuid() );
+
+                var attributeService = new AttributeService( rockContext );
                 var stepTypeService = new StepTypeService( rockContext );
                 var stepProgramGuid = stepProgram.Guid;
                 var stepTypeList = stepTypeService.Queryable().Where( st => st.StepProgram.Guid == stepProgramGuid ).ToList();
@@ -948,7 +952,6 @@ namespace com.bemaservices.MinistrySafe
                     stepType.ForeignId = 4;
                     stepType.ForeignKey = backgroundCheckPackage.ForeignKey;
 
-
                     stepType.LoadAttributes( rockContext );
                     stepType.SetAttributeValue( "Name", backgroundCheckPackage.Name );
                     stepType.SetAttributeValue( "Level", backgroundCheckPackage.Level );
@@ -958,29 +961,106 @@ namespace com.bemaservices.MinistrySafe
 
                     stepType.SaveAttributeValues( rockContext );
 
-                    // Add Score attribute to steps of this step type if it doesn't exist
-                    var stepEntityTypeId = EntityTypeCache.Get( typeof( Step ) ).Id;
-                    var attributeService = new AttributeService( rockContext );
-                    var scoreAttribute = attributeService
+                    var stepAttributes = attributeService
                         .GetByEntityTypeQualifier( stepEntityTypeId, "StepTypeId", stepType.Id.ToString(), true )
-                        .FirstOrDefault( a => a.Key == "Score" );
+                        .ToList();
 
-                    //if ( scoreAttribute == null )
-                    //{
-                    //    scoreAttribute = new Rock.Model.Attribute
-                    //    {
-                    //        EntityTypeId = stepEntityTypeId,
-                    //        EntityTypeQualifierColumn = "StepTypeId",
-                    //        EntityTypeQualifierValue = stepType.Id.ToString(),
-                    //        Key = "Score",
-                    //        Name = "Score",
-                    //        FieldTypeId = FieldTypeCache.Get( Rock.SystemGuid.FieldType.INTEGER.AsGuid() ).Id,
-                    //        IsRequired = false,
-                    //        Order = 0
-                    //    };
-                    //    attributeService.Add( scoreAttribute );
-                    //    rockContext.SaveChanges();
-                    //}
+                    var resultAttribute = stepAttributes.FirstOrDefault( a => a.Key == "Result" );
+                    if ( resultAttribute == null )
+                    {
+                        resultAttribute = new Rock.Model.Attribute
+                        {
+                            EntityTypeId = stepEntityTypeId,
+                            EntityTypeQualifierColumn = "StepTypeId",
+                            EntityTypeQualifierValue = stepType.Id.ToString(),
+                            Key = "Result",
+                            Name = "Result",
+                            FieldTypeId = FieldTypeCache.Get( Rock.SystemGuid.FieldType.SINGLE_SELECT.AsGuid() ).Id,
+                            IsRequired = false,
+                            Order = 1
+                        };
+                        resultAttribute.AttributeQualifiers.Add( new AttributeQualifier { Key = "fieldtype", Value = "ddl" } );
+                        resultAttribute.AttributeQualifiers.Add( new AttributeQualifier { Key = "values", Value = "Pass,Fail" } );
+                        attributeService.Add( resultAttribute );
+                        rockContext.SaveChanges();
+                    }
+
+                    var documentAttribute = stepAttributes.FirstOrDefault( a => a.Key == "Document" );
+                    if ( documentAttribute == null )
+                    {
+                        documentAttribute = new Rock.Model.Attribute
+                        {
+                            EntityTypeId = stepEntityTypeId,
+                            EntityTypeQualifierColumn = "StepTypeId",
+                            EntityTypeQualifierValue = stepType.Id.ToString(),
+                            Key = "Document",
+                            Name = "Document",
+                            FieldTypeId = FieldTypeCache.Get( Rock.SystemGuid.FieldType.BACKGROUNDCHECK.AsGuid() ).Id,
+                            IsRequired = false,
+                            Order = 2
+                        };
+                        attributeService.Add( documentAttribute );
+                        rockContext.SaveChanges();
+                    }
+
+                    var requestInitiationDateAttribute = stepAttributes.FirstOrDefault( a => a.Key == "RequestInitiationDate" );
+                    if ( requestInitiationDateAttribute == null )
+                    {
+                        requestInitiationDateAttribute = new Rock.Model.Attribute
+                        {
+                            EntityTypeId = stepEntityTypeId,
+                            EntityTypeQualifierColumn = "StepTypeId",
+                            EntityTypeQualifierValue = stepType.Id.ToString(),
+                            Key = "RequestInitiationDate",
+                            Name = "Request Initiation Date",
+                            FieldTypeId = FieldTypeCache.Get( Rock.SystemGuid.FieldType.DATE.AsGuid() ).Id,
+                            IsRequired = false,
+                            Order = 3
+                        };
+                        attributeService.Add( requestInitiationDateAttribute );
+                        rockContext.SaveChanges();
+                    }
+
+                    var requestApprovalDateAttribute = stepAttributes.FirstOrDefault( a => a.Key == "RequestApprovalDate" );
+                    if ( requestApprovalDateAttribute == null )
+                    {
+                        requestApprovalDateAttribute = new Rock.Model.Attribute
+                        {
+                            EntityTypeId = stepEntityTypeId,
+                            EntityTypeQualifierColumn = "StepTypeId",
+                            EntityTypeQualifierValue = stepType.Id.ToString(),
+                            Key = "RequestApprovalDate",
+                            Name = "Request Approval Date",
+                            FieldTypeId = FieldTypeCache.Get( Rock.SystemGuid.FieldType.DATE.AsGuid() ).Id,
+                            IsRequired = false,
+                            Order = 4
+                        };
+                        attributeService.Add( requestApprovalDateAttribute );
+                        rockContext.SaveChanges();
+                    }
+
+                    var ministrySafeStatusAttribute = stepAttributes.FirstOrDefault( a => a.Key == "MinistrySafeStatus" );
+                    if ( ministrySafeStatusAttribute == null )
+                    {
+                        ministrySafeStatusAttribute = new Rock.Model.Attribute
+                        {
+                            EntityTypeId = stepEntityTypeId,
+                            EntityTypeQualifierColumn = "StepTypeId",
+                            EntityTypeQualifierValue = stepType.Id.ToString(),
+                            Key = "MinistrySafeStatus",
+                            Name = "MinistrySafe Status",
+                            FieldTypeId = FieldTypeCache.Get( Rock.SystemGuid.FieldType.DEFINED_VALUE.AsGuid() ).Id,
+                            IsRequired = false,
+                            Order = 5
+                        };
+                        ministrySafeStatusAttribute.AttributeQualifiers.Add( new AttributeQualifier { Key = "definedtype", Value = statusType.Id.ToString() } );
+                        ministrySafeStatusAttribute.AttributeQualifiers.Add( new AttributeQualifier { Key = "allowmultiple", Value = "False" } );
+                        ministrySafeStatusAttribute.AttributeQualifiers.Add( new AttributeQualifier { Key = "displaydescription", Value = "False" } );
+                        ministrySafeStatusAttribute.AttributeQualifiers.Add( new AttributeQualifier { Key = "enhancedselection", Value = "False" } );
+                        ministrySafeStatusAttribute.AttributeQualifiers.Add( new AttributeQualifier { Key = "includeInactive", Value = "False" } );
+                        attributeService.Add( ministrySafeStatusAttribute );
+                        rockContext.SaveChanges();
+                    }
 
                     stepTypeMapping.Add( backgroundCheckPackage.ForeignKey, stepType.Guid );
                 }
@@ -1046,11 +1126,11 @@ namespace com.bemaservices.MinistrySafe
                     definedValue.SetAttributeValue( "MinistrySafeUserType", backgroundCheckPackage.UserTypeGuid.ToStringSafe() );
 
 
-                    //var stepTypeGuid = stepTypeMapping.GetValueOrNull( surveyCodeResponse.Code );
-                    //if ( stepTypeGuid.HasValue )
-                    //{
-                    //    definedValue.SetAttributeValue( "StepType", stepTypeGuid.ToString() );
-                    //}
+                    var stepTypeGuid = stepTypeMapping.GetValueOrNull( backgroundCheckPackage.ForeignKey );
+                    if ( stepTypeGuid.HasValue )
+                    {
+                        definedValue.SetAttributeValue( "StepType", stepTypeGuid.ToString() );
+                    }
 
                     definedValue.SaveAttributeValues( rockContext );
                 }
