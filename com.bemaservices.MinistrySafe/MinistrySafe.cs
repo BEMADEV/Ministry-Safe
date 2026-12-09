@@ -514,44 +514,63 @@ namespace com.bemaservices.MinistrySafe
         }
 
         /// <summary>
-        /// Updates the background check and workflow values.
+        /// Updates the background check and workflow values for a background check webhook.
         /// </summary>
+        /// <remarks>
+        /// The webhook is only used as a trigger. The posted body is not trusted, because the webhook can be
+        /// reached without authentication: the check is re-read from the MinistrySafe API by its id, and every
+        /// value written to Rock (status, dates, results URL, flag and user) comes from that API response. The
+        /// posted external_id is ignored, so the Rock person is resolved from MinistrySafe's own user record.
+        /// </remarks>
         /// <param name="backgroundCheckWebhook">The background check webhook.</param>
+        /// <param name="interactionId">The debugging interaction identifier.</param>
         /// <returns>True/False value of whether the request was successfully sent or not.</returns>
         private static bool UpdateBackgroundCheckAndWorkFlow( BackgroundCheckWebhook backgroundCheckWebhook, int? interactionId = null )
         {
             try
             {
+                // MinistrySafe ids are numeric; anything else is not a real check and must not reach the API path.
                 var requestId = backgroundCheckWebhook.Id;
-                var externalId = backgroundCheckWebhook.ExternalId;
-                var resultsUrl = backgroundCheckWebhook.ResultsUrl;
-                var userId = backgroundCheckWebhook.UserId;
-                var level = backgroundCheckWebhook.Level;
-                var customPackageCode = backgroundCheckWebhook.CustomBackgroundCheckPackageCode;
-                var status = backgroundCheckWebhook.Status;
-                var completionDate = backgroundCheckWebhook.CompleteDate.AsDateTime();
-                var orderDate = backgroundCheckWebhook.OrderDate.AsDateTime();
-
-                LogMessageToDebuggingInteraction( interactionId, "Loaded Background Check Properties from Webhook Data." );
-
-                bool? tazworkFlagged = null;
-                BackgroundCheckResponse getDocumentResponse;
-                List<string> errorMessages = new List<string>();
-
-                if ( MinistrySafeApiUtility.GetBackgroundCheck( backgroundCheckWebhook.Id, out getDocumentResponse, errorMessages ) )
+                if ( !IsNumericMinistrySafeId( requestId ) )
                 {
-                    tazworkFlagged = getDocumentResponse.TazworkFlagged;
+                    LogMessageToDebuggingInteraction( interactionId, "Webhook did not contain a valid background check id. Skipping." );
+                    return false;
                 }
-                else
+
+                // Re-read the check from MinistrySafe so the posted values are never trusted.
+                BackgroundCheckResponse backgroundCheckResponse;
+                var errorMessages = new List<string>();
+                if ( !MinistrySafeApiUtility.GetBackgroundCheck( requestId, out backgroundCheckResponse, errorMessages ) )
                 {
                     LogErrors( errorMessages );
-                    LogMessageToDebuggingInteraction( interactionId, "Serveral Errors have occurred. See the exception log for more details." );
-
+                    LogMessageToDebuggingInteraction( interactionId, "Could not verify the background check with MinistrySafe. See the exception log for more details." );
+                    return false;
                 }
 
-                LogMessageToDebuggingInteraction( interactionId, "Loaded tazworkFlagged info." );
+                // The person is resolved from the check's MinistrySafe user, so a check without one cannot be applied.
+                if ( !backgroundCheckResponse.UserId.HasValue )
+                {
+                    LogMessageToDebuggingInteraction( interactionId, "MinistrySafe did not return a user for this background check. Skipping." );
+                    return false;
+                }
 
-                return UpdateBackgroundCheck( requestId, externalId, resultsUrl, userId, level, customPackageCode, status, completionDate, orderDate, tazworkFlagged, null, false, interactionId );
+                LogMessageToDebuggingInteraction( interactionId, "Loaded Background Check Properties from the MinistrySafe API." );
+
+                // Pass no external id so UpdateBackgroundCheck resolves the person from the API user.
+                return UpdateBackgroundCheck(
+                    requestId,
+                    null,
+                    backgroundCheckResponse.ResultsUrl,
+                    backgroundCheckResponse.UserId,
+                    backgroundCheckResponse.Level,
+                    backgroundCheckResponse.CustomBackgroundCheckPackageCode,
+                    backgroundCheckResponse.Status,
+                    backgroundCheckResponse.CompleteDate.AsDateTime(),
+                    backgroundCheckResponse.OrderDate.AsDateTime(),
+                    backgroundCheckResponse.TazworkFlagged,
+                    null,
+                    false,
+                    interactionId );
             }
             catch ( Exception ex )
             {
@@ -2053,19 +2072,66 @@ namespace com.bemaservices.MinistrySafe
         }
 
         /// <summary>
-        /// Updates the user and workflow values.
+        /// Updates the user and workflow values for a training webhook.
         /// </summary>
+        /// <remarks>
+        /// The webhook is only used as a trigger. The posted body is not trusted, because the webhook can be
+        /// reached without authentication: the MinistrySafe user is re-read from the API, the training must be
+        /// complete there, and the completion date and external id written to Rock come from that API response.
+        /// The score and survey code are taken from the webhook; neither can mark an incomplete training as
+        /// complete or apply a training to a different person.
+        /// </remarks>
         /// <param name="trainingWebhook">The training webhook.</param>
+        /// <param name="interactionId">The debugging interaction identifier.</param>
         /// <returns>True/False value of whether the request was successfully sent or not.</returns>
-        private static bool UpdateTrainingFromWebhook( TrainingWebhook trainingWebhook )
+        private static bool UpdateTrainingFromWebhook( TrainingWebhook trainingWebhook, int? interactionId = null )
         {
-            var externalId = trainingWebhook.ExternalId;
+            // MinistrySafe ids are numeric; anything else is not a real user and must not reach the API path.
             var userId = trainingWebhook.UserId;
-            var score = trainingWebhook.Score;
-            var completedDateTime = trainingWebhook.CompleteDateTime;
-            var surveyCode = trainingWebhook.SurveyCode;
+            if ( !IsNumericMinistrySafeId( userId ) )
+            {
+                LogMessageToDebuggingInteraction( interactionId, "Webhook did not contain a valid user id. Skipping." );
+                return false;
+            }
 
-            return UpdateTraining( externalId, userId, score, surveyCode, completedDateTime, null, null );
+            // Re-read the user from MinistrySafe so the posted values are never trusted.
+            UserResponse userResponse;
+            var errorMessages = new List<string>();
+            if ( !MinistrySafeApiUtility.GetUser( userId, out userResponse, errorMessages ) )
+            {
+                LogErrors( errorMessages );
+                LogMessageToDebuggingInteraction( interactionId, "Could not verify the training with MinistrySafe. See the exception log for more details." );
+                return false;
+            }
+
+            // Only record a training that MinistrySafe itself reports as complete.
+            var completedDateTime = userResponse.CompletedDateTime.AsDateTime();
+            if ( !completedDateTime.HasValue )
+            {
+                LogMessageToDebuggingInteraction( interactionId, "MinistrySafe does not report a completed training for this user. Skipping." );
+                return false;
+            }
+
+            LogMessageToDebuggingInteraction( interactionId, "Loaded Training Properties from the MinistrySafe API." );
+
+            // Use the same external id fallback as the training import job.
+            var externalId = userResponse.PersonAliasId ?? userResponse.EmployeeId;
+
+            return UpdateTraining( externalId, userId, trainingWebhook.Score, trainingWebhook.SurveyCode, completedDateTime.Value, null, null, false, interactionId );
+        }
+
+        /// <summary>
+        /// Determines whether a webhook-supplied MinistrySafe id is a plain positive number.
+        /// </summary>
+        /// <remarks>
+        /// Webhook ids are concatenated into MinistrySafe API paths, so anything other than digits is rejected
+        /// before an API request is built.
+        /// </remarks>
+        /// <param name="id">The id from the webhook body.</param>
+        /// <returns><c>true</c> if the id contains only digits; otherwise <c>false</c>.</returns>
+        private static bool IsNumericMinistrySafeId( string id )
+        {
+            return id.IsNotNullOrWhiteSpace() && id.All( char.IsDigit );
         }
 
         /// <summary>
@@ -2857,7 +2923,7 @@ namespace com.bemaservices.MinistrySafe
             if ( trainingWebhook.CertificateUrl != null )
             {
                 responseMessage = "Valid Training Data Received";
-                return UpdateTrainingFromWebhook( trainingWebhook );
+                return UpdateTrainingFromWebhook( trainingWebhook, interactionId );
             }
 
             // Try casting as Background Check

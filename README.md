@@ -8,3 +8,5 @@ If you wish to have the timeline moved along for a specific plugin, we can discu
 The MinistrySafe settings block can optionally require HTTP Basic Authentication on incoming webhooks. Configure both a username and password to enable it; leave both blank to keep authentication disabled. The password is stored encrypted, and the block lets administrators replace it or clear both credentials without displaying the saved password.
 
 Use HTTPS for the webhook URL. HTTP Basic credentials are Base64-encoded, not encrypted, and must not be sent over an unencrypted connection.
+
+When webhook credentials are configured, or a request includes an `Authorization` header, the webhook endpoint rejects any request that Rock receives over HTTP with `403 Forbidden`. It does not redirect, and it does not trust `X-Forwarded-Proto` or similar headers. If TLS terminates at a reverse proxy or load balancer, the connection from the proxy to Rock must also use HTTPS, or authenticated webhooks will be rejected.

@@ -20,7 +20,8 @@ namespace com.bemaservices.MinistrySafe.Webhooks
             NotConfigured,
             Authorized,
             Unauthorized,
-            Misconfigured
+            Misconfigured,
+            InsecureTransport
         }
 
         public MinistrySafeMiddleware( OwinMiddleware next )
@@ -52,6 +53,12 @@ namespace com.bemaservices.MinistrySafe.Webhooks
             try
             {
                 var authenticationStatus = AuthenticateWebhook( context.Request );
+                if ( authenticationStatus == WebhookAuthenticationStatus.InsecureTransport )
+                {
+                    await SendHttpsRequired( context );
+                    return;
+                }
+
                 if ( authenticationStatus == WebhookAuthenticationStatus.Misconfigured )
                 {
                     ExceptionLogService.LogException(
@@ -120,14 +127,23 @@ namespace com.bemaservices.MinistrySafe.Webhooks
 
                 var hasUsername = !string.IsNullOrEmpty( username );
                 var hasPassword = !string.IsNullOrEmpty( encryptedPassword );
-                if ( !hasUsername && !hasPassword )
-                {
-                    return WebhookAuthenticationStatus.NotConfigured;
-                }
-
-                if ( !hasUsername || string.IsNullOrWhiteSpace( username ) || username.Contains( ":" ) || !hasPassword )
+                var hasConfiguredCredentials = hasUsername || hasPassword;
+                if ( hasConfiguredCredentials &&
+                    ( !hasUsername || string.IsNullOrWhiteSpace( username ) || username.Contains( ":" ) || !hasPassword ) )
                 {
                     return WebhookAuthenticationStatus.Misconfigured;
+                }
+
+                var authorizationHeader = request.Headers.Get( "Authorization" );
+                var isSecureRequest = string.Equals( request.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase );
+                if ( !isSecureRequest && ( hasConfiguredCredentials || !string.IsNullOrWhiteSpace( authorizationHeader ) ) )
+                {
+                    return WebhookAuthenticationStatus.InsecureTransport;
+                }
+
+                if ( !hasConfiguredCredentials )
+                {
+                    return WebhookAuthenticationStatus.NotConfigured;
                 }
 
                 var password = Encryption.DecryptString( encryptedPassword );
@@ -136,7 +152,7 @@ namespace com.bemaservices.MinistrySafe.Webhooks
                     return WebhookAuthenticationStatus.Misconfigured;
                 }
 
-                return HasValidBasicCredentials( request.Headers.Get( "Authorization" ), username, password )
+                return HasValidBasicCredentials( authorizationHeader, username, password )
                     ? WebhookAuthenticationStatus.Authorized
                     : WebhookAuthenticationStatus.Unauthorized;
             }
@@ -195,6 +211,13 @@ namespace com.bemaservices.MinistrySafe.Webhooks
         {
             context.Response.StatusCode = ( int ) HttpStatusCode.InternalServerError;
             context.Response.ReasonPhrase = "Webhook authentication is not configured correctly.";
+        }
+
+        private async Task SendHttpsRequired( IOwinContext context )
+        {
+            context.Response.StatusCode = ( int ) HttpStatusCode.Forbidden;
+            context.Response.ReasonPhrase = "HTTPS is required for webhook authentication.";
+            await context.Response.WriteAsync( "HTTPS is required for webhook authentication." );
         }
 
         private void SendBadRequest( IOwinContext context, string addlInfo = "" )
