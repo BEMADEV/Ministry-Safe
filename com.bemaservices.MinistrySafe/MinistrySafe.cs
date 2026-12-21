@@ -282,24 +282,42 @@ namespace com.bemaservices.MinistrySafe
         {
             var isAuthorized = this.IsAuthorized( Rock.Security.Authorization.VIEW, this.GetCurrentPerson() );
 
-            if ( isAuthorized )
-            {
-                BackgroundCheckResponse getDocumentResponse;
-                List<string> errorMessages = new List<string>();
-
-                if ( MinistrySafeApiUtility.GetBackgroundCheck( backgroundCheckId, out getDocumentResponse, errorMessages ) )
-                {
-                    return getDocumentResponse.ResultsUrl;
-                }
-                else
-                {
-                    LogErrors( errorMessages );
-                }
-                return backgroundCheckId;
-            }
-            else
+            // Only checks Rock already has from MinistrySafe can be looked up, so ids can't be enumerated (RSA-0115-005).
+            if ( !isAuthorized || !IsKnownBackgroundCheck( backgroundCheckId ) )
             {
                 return "Unauthorized";
+            }
+
+            BackgroundCheckResponse getDocumentResponse;
+            List<string> errorMessages = new List<string>();
+
+            if ( MinistrySafeApiUtility.GetBackgroundCheck( backgroundCheckId, out getDocumentResponse, errorMessages ) )
+            {
+                return getDocumentResponse.ResultsUrl;
+            }
+
+            // GetBackgroundCheck.ashx redirects to whatever is returned, so a failure must not return the posted id.
+            LogErrors( errorMessages );
+            return null;
+        }
+
+        /// <summary>
+        /// Determines whether Rock has a MinistrySafe background check with this MinistrySafe id.
+        /// </summary>
+        /// <param name="backgroundCheckId">The MinistrySafe background check identifier.</param>
+        /// <returns><c>true</c> if Rock has the background check; otherwise <c>false</c>.</returns>
+        private static bool IsKnownBackgroundCheck( string backgroundCheckId )
+        {
+            if ( backgroundCheckId.IsNullOrWhiteSpace() )
+            {
+                return false;
+            }
+
+            using ( var rockContext = new RockContext() )
+            {
+                return new BackgroundCheckService( rockContext ).Queryable()
+                    .AsNoTracking()
+                    .Any( c => c.ForeignId == 4 && ( c.ResponseId == backgroundCheckId || c.RequestId == backgroundCheckId ) );
             }
         }
 
