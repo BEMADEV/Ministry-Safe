@@ -86,6 +86,11 @@ namespace com.bemaservices.MinistrySafe
         #region Private Fields
 
         /// <summary>
+        /// The most characters of a posted webhook body written to the debugging interaction.
+        /// </summary>
+        private const int MaximumLoggedWebhookLength = 10000;
+
+        /// <summary>
         /// The objects to use when locking our use of the workflow's attribute values and the webhook's use of them.
         /// We're using a concurrent dictionary to hold small lock objects that are based on the workflow id so
         /// we don't needlessly lock two different workflow's from being worked on at the same time.
@@ -1480,7 +1485,7 @@ namespace com.bemaservices.MinistrySafe
                 LogMessageToDebuggingInteraction(
                     interactionId,
                     String.Format(
-                        "Received Api Data </br> {0}</br></br>",
+                        "Received Api Data: {0}",
                         getAllBackgroundCheckResponses.ToJson()
                         )
                     );
@@ -2019,7 +2024,7 @@ namespace com.bemaservices.MinistrySafe
                 LogMessageToDebuggingInteraction(
                     interactionId,
                     String.Format(
-                        "Received Api Data </br> {0}</br></br>",
+                        "Received Api Data: {0}",
                         getAllTrainingResponses.ToJson()
                         )
                     );
@@ -2699,10 +2704,11 @@ namespace com.bemaservices.MinistrySafe
                     var interaction = interactionService.Get( interactionId.Value );
                     if ( interaction != null )
                     {
+                        // Messages can include posted webhook data, so they are encoded before they are stored (RSA-0115-003).
                         StringBuilder sb = new StringBuilder( interaction.InteractionData );
                         sb.AppendFormat( "</br>[{0}] {1}"
                                 , RockDateTime.Now.ToString()
-                                , logMessage
+                                , logMessage.EncodeHtml()
                             );
                         interaction.InteractionData = sb.ToString();
                         rockContext.SaveChanges();
@@ -2902,11 +2908,12 @@ namespace com.bemaservices.MinistrySafe
                 return false;
             }
 
+            // The body is capped so a large post can't bloat the interaction (RSA-0115-003).
             LogMessageToDebuggingInteraction(
                 interactionId,
                 String.Format(
-                    "Received Webhook Data </br> {0}</br></br>",
-                    postedData
+                    "Received Webhook Data: {0}",
+                    Rock.StringExtensions.Truncate( postedData, MaximumLoggedWebhookLength )
                     )
                 );
 
