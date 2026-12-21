@@ -53,9 +53,10 @@ namespace com.bemaservices.MinistrySafe.Migrations
             RockMigrationHelper.AddOrUpdatePersonAttributeByGuid( @"6B6AA175-4758-453F-8D83-FCD8044B5F36", new List<string> { "4D1E1EBA-ABF2-4A7C-8ADF-65CB5AAE94E2" }, @"Request Approved Date", @"Request Approved Date", @"MinistrySafe_RequestApprovedDate", @"", @"", 15310, "", @"DFD6B5BC-F509-4E2D-AA10-8C9682EF516B" );
         }
 
-        private void UpdateBadge()
-        {
-            RockMigrationHelper.AddBadgeAttributeValue( "44FE66BE-C43F-43C7-AA8E-5209926C9945", "01C9BA59-D8D4-4137-90A6-B3C06C70BBC3", @"
+        /// <summary>
+        /// The background check badge Lava this migration ships. EscapeBadgeLava only updates badges that still match it.
+        /// </summary>
+        internal const string BackgroundCheckBadgeLava = @"
                 {% assign backgroundCheckDate = Person | Attribute:'BackgroundCheckDate' %}
                 {% assign backgroundCheckResult = Person | Attribute:'BackgroundCheckResult' %}
                 {% assign ministrySafeStatus = Person | Attribute:'MinistrySafeStatus' %}
@@ -106,8 +107,11 @@ namespace com.bemaservices.MinistrySafe.Migrations
                 <div class='rockbadge rockbadge-icon' data-toggle='tooltip' data-original-title='{{ tooltipText }}'>
                     <i class='badge-icon fa fa-shield' style='color: {{badgeColor}};'></i>
                 </div>
-                " );
-            
+                ";
+
+        private void UpdateBadge()
+        {
+            RockMigrationHelper.AddBadgeAttributeValue( "44FE66BE-C43F-43C7-AA8E-5209926C9945", "01C9BA59-D8D4-4137-90A6-B3C06C70BBC3", BackgroundCheckBadgeLava );
         }
 
         private void AddDefinedValues()
