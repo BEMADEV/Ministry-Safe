@@ -541,9 +541,10 @@ namespace com.bemaservices.MinistrySafe
         /// </summary>
         /// <remarks>
         /// The webhook is only used as a trigger. The posted body is not trusted, because the webhook can be
-        /// reached without authentication: the check is re-read from the MinistrySafe API by its id, and every
-        /// value written to Rock (status, dates, results URL, flag and user) comes from that API response. The
+        /// reached without authentication: the check is re-read from the MinistrySafe API by its id, and the
+        /// status, order date, results URL, flag and user written to Rock come from that API response. The
         /// posted external_id is ignored, so the Rock person is resolved from MinistrySafe's own user record.
+        /// The completion date is the one exception; see <see cref="GetVerifiedCompletionDate"/>.
         /// </remarks>
         /// <param name="backgroundCheckWebhook">The background check webhook.</param>
         /// <param name="interactionId">The debugging interaction identifier.</param>
@@ -588,7 +589,7 @@ namespace com.bemaservices.MinistrySafe
                     backgroundCheckResponse.Level,
                     backgroundCheckResponse.CustomBackgroundCheckPackageCode,
                     backgroundCheckResponse.Status,
-                    backgroundCheckResponse.CompleteDate.AsDateTime(),
+                    GetVerifiedCompletionDate( backgroundCheckResponse, backgroundCheckWebhook, interactionId ),
                     backgroundCheckResponse.OrderDate.AsDateTime(),
                     backgroundCheckResponse.TazworkFlagged,
                     null,
@@ -2141,6 +2142,52 @@ namespace com.bemaservices.MinistrySafe
             var externalId = userResponse.PersonAliasId ?? userResponse.EmployeeId;
 
             return UpdateTraining( externalId, userId, trainingWebhook.Score, trainingWebhook.SurveyCode, completedDateTime.Value, null, null, false, interactionId );
+        }
+
+        /// <summary>
+        /// Gets the completion date to save for a background check webhook.
+        /// </summary>
+        /// <remarks>
+        /// MinistrySafe's background check API doesn't return a completion date, so the webhook's date is the only
+        /// real one. It is used only when MinistrySafe itself reports the check as completed, and only when it falls
+        /// between the check's order date and now, so a forged post can't date a check outside that range. Without
+        /// it, UpdateBackgroundCheck falls back to the order date, as the import job does.
+        /// </remarks>
+        /// <param name="backgroundCheckResponse">The background check, as the MinistrySafe API returned it.</param>
+        /// <param name="backgroundCheckWebhook">The posted webhook.</param>
+        /// <param name="interactionId">The debugging interaction identifier.</param>
+        /// <returns>The completion date, or <c>null</c> if there is no date that can be trusted.</returns>
+        private static DateTime? GetVerifiedCompletionDate( BackgroundCheckResponse backgroundCheckResponse, BackgroundCheckWebhook backgroundCheckWebhook, int? interactionId )
+        {
+            var apiCompletionDate = backgroundCheckResponse.CompleteDate.AsDateTime();
+            if ( apiCompletionDate.HasValue )
+            {
+                return apiCompletionDate;
+            }
+
+            var postedCompletionDate = backgroundCheckWebhook.CompleteDate.AsDateTime();
+            if ( !postedCompletionDate.HasValue )
+            {
+                return null;
+            }
+
+            var isCompleted = BackgroundCheckStatuses.COMPLETED_NEEDS_REVIEW.Contains( backgroundCheckResponse.Status ) ||
+                BackgroundCheckStatuses.COMPLETED_CLEARED.Contains( backgroundCheckResponse.Status );
+            if ( !isCompleted )
+            {
+                LogMessageToDebuggingInteraction( interactionId, "MinistrySafe does not report this background check as completed. Ignoring the posted completion date." );
+                return null;
+            }
+
+            // A day of leeway allows for MinistrySafe's time zone differing from Rock's.
+            var orderDate = backgroundCheckResponse.OrderDate.AsDateTime();
+            if ( ( orderDate.HasValue && postedCompletionDate.Value < orderDate.Value ) || postedCompletionDate.Value > RockDateTime.Now.AddDays( 1 ) )
+            {
+                LogMessageToDebuggingInteraction( interactionId, "The posted completion date is before the check's order date or in the future. Ignoring it." );
+                return null;
+            }
+
+            return postedCompletionDate;
         }
 
         /// <summary>
