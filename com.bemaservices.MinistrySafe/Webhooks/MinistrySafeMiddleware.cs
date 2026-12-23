@@ -135,7 +135,8 @@ namespace com.bemaservices.MinistrySafe.Webhooks
                 }
 
                 var authorizationHeader = request.Headers.Get( "Authorization" );
-                var isSecureRequest = string.Equals( request.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase );
+                var isSecureRequest = string.Equals( request.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase ) ||
+                    IsForwardedFromHttps( request );
                 if ( !isSecureRequest && ( hasConfiguredCredentials || !string.IsNullOrWhiteSpace( authorizationHeader ) ) )
                 {
                     return WebhookAuthenticationStatus.InsecureTransport;
@@ -211,6 +212,30 @@ namespace com.bemaservices.MinistrySafe.Webhooks
         {
             context.Response.StatusCode = ( int ) HttpStatusCode.InternalServerError;
             context.Response.ReasonPhrase = "Webhook authentication is not configured correctly.";
+        }
+
+        /// <summary>
+        /// Determines whether a proxy or load balancer in front of Rock received the request over HTTPS.
+        /// </summary>
+        /// <remarks>
+        /// When TLS ends at a proxy, Rock receives the request over HTTP and the proxy reports the original scheme
+        /// in X-Forwarded-Proto. Rock trusts the same header when it decides whether its own cookies are secure
+        /// (Rock.Security.Authorization). A client can send the header itself, but that only matters to someone who
+        /// already has the webhook credentials, and a proxy overwrites it for requests that reached it over HTTP.
+        /// With several proxies the first value is the scheme the original caller used.
+        /// </remarks>
+        /// <param name="request">The request.</param>
+        /// <returns><c>true</c> if the forwarded scheme is HTTPS; otherwise <c>false</c>.</returns>
+        private static bool IsForwardedFromHttps( IOwinRequest request )
+        {
+            var forwardedProto = request.Headers.Get( "X-Forwarded-Proto" );
+            if ( string.IsNullOrWhiteSpace( forwardedProto ) )
+            {
+                return false;
+            }
+
+            var originalProto = forwardedProto.Split( ',' )[0].Trim();
+            return string.Equals( originalProto, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase );
         }
 
         private async Task SendHttpsRequired( IOwinContext context )

@@ -9,4 +9,4 @@ The MinistrySafe settings block can optionally require HTTP Basic Authentication
 
 Use HTTPS for the webhook URL. HTTP Basic credentials are Base64-encoded, not encrypted, and must not be sent over an unencrypted connection.
 
-When webhook credentials are configured, or a request includes an `Authorization` header, the webhook endpoint rejects any request that Rock receives over HTTP with `403 Forbidden`. It does not redirect, and it does not trust `X-Forwarded-Proto` or similar headers. If TLS terminates at a reverse proxy or load balancer, the connection from the proxy to Rock must also use HTTPS, or authenticated webhooks will be rejected.
+When webhook credentials are configured, or a request includes an `Authorization` header, the webhook endpoint rejects any request that did not arrive over HTTPS with `403 Forbidden`. It does not redirect. If TLS ends at a reverse proxy or load balancer, the endpoint accepts the request when the proxy sends `X-Forwarded-Proto: https`, as Rock does for its own secure cookies. Make sure the proxy sets that header and replaces any value the caller sent.
