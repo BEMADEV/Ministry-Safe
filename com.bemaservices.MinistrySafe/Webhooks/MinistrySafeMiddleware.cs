@@ -203,6 +203,14 @@ namespace com.bemaservices.MinistrySafe.Webhooks
 
         private void SendNotAuthorized( IOwinContext context )
         {
+            // ASP.NET forms authentication turns a 401 into a 302 to the login page, which a webhook sender may follow
+            // and read as a successful delivery. Keep the 401 so the sender sees the credentials were refused.
+            var httpContext = context.Get<System.Web.HttpContextBase>( typeof( System.Web.HttpContextBase ).FullName );
+            if ( httpContext != null )
+            {
+                httpContext.Response.SuppressFormsAuthenticationRedirect = true;
+            }
+
             context.Response.StatusCode = ( int ) HttpStatusCode.Unauthorized;
             context.Response.Headers.Set( "WWW-Authenticate", "Basic realm=\"MinistrySafe\"" );
             context.Response.ReasonPhrase = "Unauthorized.";
