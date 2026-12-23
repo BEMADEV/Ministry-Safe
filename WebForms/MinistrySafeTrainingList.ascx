@@ -27,7 +27,7 @@
                         <Rock:Grid ID="gUser" runat="server" AllowSorting="true" PersonIdField="PersonId">
                             <Columns>
 
-                                <Rock:RockBoundField DataField="Name" HeaderText="Name" SortExpression="Name" HtmlEncode="false" />
+                                <Rock:RockBoundField DataField="Name" HeaderText="Name" SortExpression="Name" />
                                 <Rock:DateField DataField="RequestDate" HeaderText="Requested" SortExpression="RequestDate" />
                                 <Rock:DateField DataField="CompletedDateTime" HeaderText="Completed" SortExpression="ResponseDate" />
                                 <Rock:DateField DataField="Score" HeaderText="Score" SortExpression="Score" />

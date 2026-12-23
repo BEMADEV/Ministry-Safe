@@ -32,6 +32,7 @@ using Humanizer;
 using Newtonsoft.Json;
 using Rock;
 using Rock.Attribute;
+using Rock.Communication;
 using Rock.Data;
 using Rock.IpAddress;
 using Rock.Model;
@@ -66,10 +67,28 @@ namespace com.bemaservices.MinistrySafe
         DefaultBooleanValue = false,
         Order = 2
         )]
+    [TextField( "Webhook Authentication Username",
+        Description = "Optional HTTP Basic Authentication username for incoming MinistrySafe webhooks. Configure together with a password to require authentication.",
+        Key = MinistrySafeConstants.MINISTRYSAFE_ATTRIBUTE_WEBHOOK_USERNAME,
+        IsRequired = false,
+        DefaultValue = "",
+        Order = 3 )]
+    [EncryptedTextField( "Webhook Authentication Password",
+        Description = "Optional HTTP Basic Authentication password for incoming MinistrySafe webhooks. Stored encrypted.",
+        Key = MinistrySafeConstants.MINISTRYSAFE_ATTRIBUTE_WEBHOOK_PASSWORD,
+        IsRequired = false,
+        DefaultValue = "",
+        Order = 4,
+        IsPassword = true )]
 
     public class MinistrySafe : BackgroundCheckComponent
     {
         #region Private Fields
+
+        /// <summary>
+        /// The most characters of a posted webhook body written to the debugging interaction.
+        /// </summary>
+        private const int MaximumLoggedWebhookLength = 10000;
 
         /// <summary>
         /// The objects to use when locking our use of the workflow's attribute values and the webhook's use of them.
@@ -121,6 +140,14 @@ namespace com.bemaservices.MinistrySafe
                     if ( !GetPerson( rockContext, workflow, personAttribute, out person, out personAliasId, errorMessages ) )
                     {
                         errorMessages.Add( "Unable to get Person." );
+                        UpdateWorkflowRequestStatus( workflow, rockContext, "FAIL" );
+                        UpdateWorkflowRequestMessage( workflow, rockContext, errorMessages.AsDelimited( ", " ) );
+                        return true;
+                    }
+
+                    if ( !EmailAddressFieldValidator.IsValid( person.Email ) )
+                    {
+                        errorMessages.Add( "Person does not have a valid email address." );
                         UpdateWorkflowRequestStatus( workflow, rockContext, "FAIL" );
                         UpdateWorkflowRequestMessage( workflow, rockContext, errorMessages.AsDelimited( ", " ) );
                         return true;
@@ -182,12 +209,17 @@ namespace com.bemaservices.MinistrySafe
                     }
 
                     string requestId;
-                    if ( !CreateBackgroundCheck( userId, level, packageCode, userType, childServing, over13, salaryRange, out requestId, errorMessages ) )
+                    string applicantInterfaceUrl;
+                    if ( !CreateBackgroundCheck( userId, level, packageCode, userType, childServing, over13, salaryRange, out requestId, out applicantInterfaceUrl, errorMessages ) )
                     {
                         errorMessages.Add( "Unable to create background check." );
                         UpdateWorkflowRequestStatus( workflow, rockContext, "FAIL" );
                         UpdateWorkflowRequestMessage( workflow, rockContext, errorMessages.AsDelimited( ", " ) );
                         return true;
+                    }
+                    else
+                    {
+                        UpdateWorkflowApplicantInterfaceUrl( workflow, rockContext, applicantInterfaceUrl );
                     }
 
                     using ( var newRockContext = new RockContext() )
@@ -250,24 +282,42 @@ namespace com.bemaservices.MinistrySafe
         {
             var isAuthorized = this.IsAuthorized( Rock.Security.Authorization.VIEW, this.GetCurrentPerson() );
 
-            if ( isAuthorized )
-            {
-                BackgroundCheckResponse getDocumentResponse;
-                List<string> errorMessages = new List<string>();
-
-                if ( MinistrySafeApiUtility.GetBackgroundCheck( backgroundCheckId, out getDocumentResponse, errorMessages ) )
-                {
-                    return getDocumentResponse.ResultsUrl;
-                }
-                else
-                {
-                    LogErrors( errorMessages );
-                }
-                return backgroundCheckId;
-            }
-            else
+            // Only checks Rock already has from MinistrySafe can be looked up, so ids can't be enumerated (RSA-0115-005).
+            if ( !isAuthorized || !IsKnownBackgroundCheck( backgroundCheckId ) )
             {
                 return "Unauthorized";
+            }
+
+            BackgroundCheckResponse getDocumentResponse;
+            List<string> errorMessages = new List<string>();
+
+            if ( MinistrySafeApiUtility.GetBackgroundCheck( backgroundCheckId, out getDocumentResponse, errorMessages ) )
+            {
+                return getDocumentResponse.ResultsUrl;
+            }
+
+            // GetBackgroundCheck.ashx redirects to whatever is returned, so a failure must not return the posted id.
+            LogErrors( errorMessages );
+            return null;
+        }
+
+        /// <summary>
+        /// Determines whether Rock has a MinistrySafe background check with this MinistrySafe id.
+        /// </summary>
+        /// <param name="backgroundCheckId">The MinistrySafe background check identifier.</param>
+        /// <returns><c>true</c> if Rock has the background check; otherwise <c>false</c>.</returns>
+        private static bool IsKnownBackgroundCheck( string backgroundCheckId )
+        {
+            if ( backgroundCheckId.IsNullOrWhiteSpace() )
+            {
+                return false;
+            }
+
+            using ( var rockContext = new RockContext() )
+            {
+                return new BackgroundCheckService( rockContext ).Queryable()
+                    .AsNoTracking()
+                    .Any( c => c.ForeignId == 4 && ( c.ResponseId == backgroundCheckId || c.RequestId == backgroundCheckId ) );
             }
         }
 
@@ -335,12 +385,6 @@ namespace com.bemaservices.MinistrySafe
                             FieldTypeCache.Get( Rock.SystemGuid.FieldType.TEXT.AsGuid() ), rockContext,
                             new Dictionary<string, string> { { "ispassword", "false" } } ) )
                         {
-                        }
-
-                        if ( reportStatus.IsNullOrWhiteSpace() && ( recommendation == "Invitation Expired" || recommendation == "Cancelled" ) )
-                        {
-                            workflow.CompletedDateTime = RockDateTime.Now;
-                            workflow.MarkComplete( recommendation );
                         }
                     }
 
@@ -493,44 +537,64 @@ namespace com.bemaservices.MinistrySafe
         }
 
         /// <summary>
-        /// Updates the background check and workflow values.
+        /// Updates the background check and workflow values for a background check webhook.
         /// </summary>
+        /// <remarks>
+        /// The webhook is only used as a trigger. The posted body is not trusted, because the webhook can be
+        /// reached without authentication: the check is re-read from the MinistrySafe API by its id, and the
+        /// status, order date, results URL, flag and user written to Rock come from that API response. The
+        /// posted external_id is ignored, so the Rock person is resolved from MinistrySafe's own user record.
+        /// The completion date is the one exception; see <see cref="GetVerifiedCompletionDate"/>.
+        /// </remarks>
         /// <param name="backgroundCheckWebhook">The background check webhook.</param>
+        /// <param name="interactionId">The debugging interaction identifier.</param>
         /// <returns>True/False value of whether the request was successfully sent or not.</returns>
         private static bool UpdateBackgroundCheckAndWorkFlow( BackgroundCheckWebhook backgroundCheckWebhook, int? interactionId = null )
         {
             try
             {
+                // MinistrySafe ids are numeric; anything else is not a real check and must not reach the API path.
                 var requestId = backgroundCheckWebhook.Id;
-                var externalId = backgroundCheckWebhook.ExternalId;
-                var resultsUrl = backgroundCheckWebhook.ResultsUrl;
-                var userId = backgroundCheckWebhook.UserId;
-                var level = backgroundCheckWebhook.Level;
-                var customPackageCode = backgroundCheckWebhook.CustomBackgroundCheckPackageCode;
-                var status = backgroundCheckWebhook.Status;
-                var completionDate = backgroundCheckWebhook.CompleteDate.AsDateTime();
-                var orderDate = backgroundCheckWebhook.OrderDate.AsDateTime();
-
-                LogMessageToDebuggingInteraction( interactionId, "Loaded Background Check Properties from Webhook Data." );
-
-                bool? tazworkFlagged = null;
-                BackgroundCheckResponse getDocumentResponse;
-                List<string> errorMessages = new List<string>();
-
-                if ( MinistrySafeApiUtility.GetBackgroundCheck( backgroundCheckWebhook.Id, out getDocumentResponse, errorMessages ) )
+                if ( !IsNumericMinistrySafeId( requestId ) )
                 {
-                    tazworkFlagged = getDocumentResponse.TazworkFlagged;
+                    LogMessageToDebuggingInteraction( interactionId, "Webhook did not contain a valid background check id. Skipping." );
+                    return false;
                 }
-                else
+
+                // Re-read the check from MinistrySafe so the posted values are never trusted.
+                BackgroundCheckResponse backgroundCheckResponse;
+                var errorMessages = new List<string>();
+                if ( !MinistrySafeApiUtility.GetBackgroundCheck( requestId, out backgroundCheckResponse, errorMessages ) )
                 {
                     LogErrors( errorMessages );
-                    LogMessageToDebuggingInteraction( interactionId, "Serveral Errors have occurred. See the exception log for more details." );
-
+                    LogMessageToDebuggingInteraction( interactionId, "Could not verify the background check with MinistrySafe. See the exception log for more details." );
+                    return false;
                 }
 
-                LogMessageToDebuggingInteraction( interactionId, "Loaded tazworkFlagged info." );
+                // The person is resolved from the check's MinistrySafe user, so a check without one cannot be applied.
+                if ( !backgroundCheckResponse.UserId.HasValue )
+                {
+                    LogMessageToDebuggingInteraction( interactionId, "MinistrySafe did not return a user for this background check. Skipping." );
+                    return false;
+                }
 
-                return UpdateBackgroundCheck( requestId, externalId, resultsUrl, userId, level, customPackageCode, status, completionDate, orderDate, tazworkFlagged, null, interactionId );
+                LogMessageToDebuggingInteraction( interactionId, "Loaded Background Check Properties from the MinistrySafe API." );
+
+                // Pass no external id so UpdateBackgroundCheck resolves the person from the API user.
+                return UpdateBackgroundCheck(
+                    requestId,
+                    null,
+                    backgroundCheckResponse.ResultsUrl,
+                    backgroundCheckResponse.UserId,
+                    backgroundCheckResponse.Level,
+                    backgroundCheckResponse.CustomBackgroundCheckPackageCode,
+                    backgroundCheckResponse.Status,
+                    GetVerifiedCompletionDate( backgroundCheckResponse, backgroundCheckWebhook, interactionId ),
+                    backgroundCheckResponse.OrderDate.AsDateTime(),
+                    backgroundCheckResponse.TazworkFlagged,
+                    null,
+                    false,
+                    interactionId );
             }
             catch ( Exception ex )
             {
@@ -557,9 +621,12 @@ namespace com.bemaservices.MinistrySafe
         /// <param name="status">The status.</param>
         /// <param name="completionDate">The completion date.</param>
         /// <param name="orderDate">The order date.</param>
+        /// <param name="tazworkFlagged">if set to <c>true</c> [tazwork flagged].</param>
         /// <param name="workflowTypeCache">The workflow type cache.</param>
+        /// <param name="relaunchCompletedWorkflows">if set to <c>true</c>, launch a new workflow if the existing workflow has already completed.</param>
+        /// <param name="interactionId">The interaction identifier.</param>
         /// <returns><c>true</c> if XXXX, <c>false</c> otherwise.</returns>
-        private static bool UpdateBackgroundCheck( string requestId, string externalId, string resultsUrl, int? userId, int? level, string customPackageCode, string status, DateTime? completionDate, DateTime? orderDate, bool? tazworkFlagged = null, WorkflowTypeCache workflowTypeCache = null, int? interactionId = null )
+        private static bool UpdateBackgroundCheck( string requestId, string externalId, string resultsUrl, int? userId, int? level, string customPackageCode, string status, DateTime? completionDate, DateTime? orderDate, bool? tazworkFlagged = null, WorkflowTypeCache workflowTypeCache = null, bool relaunchCompletedWorkflows = false, int? interactionId = null )
         {
             try
             {
@@ -570,22 +637,78 @@ namespace com.bemaservices.MinistrySafe
                     //string userType = null;
                     var backgroundCheckService = new BackgroundCheckService( rockContext );
                     var errorMessages = new List<string>();
-                    if ( externalId == null )
+
+                    int? personAliasId = externalId?.RemoveAllNonNumericCharacters().AsIntegerOrNull();
+                    if ( personAliasId == null )
                     {
-                        externalId = FindRockPerson( userId.ToString(), rockContext, errorMessages );
+                        personAliasId = FindRockPerson( userId.ToString(), rockContext, errorMessages );
                     }
 
-                    int? personAliasId = externalId.RemoveAllNonNumericCharacters().AsIntegerOrNull();
+                    if ( personAliasId == null )
+                    {
+                        LogMessageToDebuggingInteraction( interactionId, string.Format( "Failed to find PersonAliasId for {0}. Skipping import.", externalId ) );
+                        return false;
+                    }
+
                     LogMessageToDebuggingInteraction( interactionId, "Found PersonAliasId. Searching for Background Check." );
 
-                    var backgroundCheck = new BackgroundCheckService( rockContext )
+                    var personBackgroundChecks = new BackgroundCheckService( rockContext )
                         .Queryable( "PersonAlias.Person" )
-                        .Where( g => ( requestId != null && g.RequestId == requestId ) || ( requestId == null && g.PersonAliasId == personAliasId ) )
+                        .Where( g => ( requestId != null && g.RequestId == requestId ) || ( g.PersonAliasId == personAliasId ) )
                         .Where( g => g.ForeignId == 4 )
+                        .OrderBy( m => m.ResponseDate.HasValue )
+                        .ThenByDescending( m => m.ResponseDate )
+                        .ThenByDescending( m => m.RequestDate );
+
+                    var backgroundCheck = personBackgroundChecks
+                        .Where( g => ( requestId != null && g.RequestId == requestId ) || ( requestId == null && g.PersonAliasId == personAliasId ) )
                         .OrderBy( m => m.ResponseDate.HasValue )
                         .ThenByDescending( m => m.ResponseDate )
                         .ThenByDescending( m => m.RequestDate )
                         .FirstOrDefault();
+
+                    // Is it older than the most recent completed one?
+                    var mostRecentBackgroundCheck = personBackgroundChecks.FirstOrDefault();
+                    if ( mostRecentBackgroundCheck != null &&
+                        orderDate != null &&
+                        ( backgroundCheck == null || backgroundCheck != mostRecentBackgroundCheck )
+                        )
+                    {
+                        LogMessageToDebuggingInteraction( interactionId, String.Format( "Using Background Check Id {0} with RequestDate {1} as Latest Background Check", mostRecentBackgroundCheck.Id, mostRecentBackgroundCheck.RequestDate ) );
+
+                        var existingDateTime = DateTime.Parse( mostRecentBackgroundCheck.RequestDate.ToShortDateTimeString() );
+                        var importedDateTime = DateTime.Parse( orderDate.Value.ToShortDateTimeString() );
+                        int dateCompareResult = DateTime.Compare( existingDateTime, importedDateTime );
+                        string relationship = string.Empty;
+                        if ( dateCompareResult < 0 )
+                            relationship = "is earlier than";
+                        else if ( dateCompareResult == 0 )
+                            relationship = "is the same time as";
+                        else
+                            relationship = "is later than";
+
+                        LogMessageToDebuggingInteraction( interactionId, String.Format(
+                            "Existing OrderDate of {0} {1} Imported OrderDate of {2}"
+                            , existingDateTime
+                            , relationship
+                            , importedDateTime ) );
+
+                        LogMessageToDebuggingInteraction( interactionId, String.Format(
+                            "Existing OrderDate.Ticks of {0} {1} Imported OrderDate.Ticks of {2}"
+                            , existingDateTime.Ticks
+                            , relationship
+                            , importedDateTime.Ticks ) );
+
+                        if ( dateCompareResult >= 0 )
+                        {
+                            LogMessageToDebuggingInteraction( interactionId, "Existing background check is up to date. Skipping import." );
+                            return true;
+                        }
+                        else
+                        {
+                            LogMessageToDebuggingInteraction( interactionId, "Imported Background Check is newer. Proceeding with import." );
+                        }
+                    }
 
                     if ( backgroundCheck != null )
                     {
@@ -615,10 +738,10 @@ namespace com.bemaservices.MinistrySafe
                     backgroundCheck.Status = status;
                     if ( backgroundCheck.Status.IsNullOrWhiteSpace() )
                     {
-                        backgroundCheck.Status = "consider";
+                        backgroundCheck.Status = "ready";
                     }
 
-                    if ( tazworkFlagged != null && tazworkFlagged != true )
+                    if ( BackgroundCheckStatuses.COMPLETED_NEEDS_REVIEW.Contains( backgroundCheck.Status ) && tazworkFlagged != null && tazworkFlagged != true )
                     {
                         backgroundCheck.Status = "clear";
                     }
@@ -641,48 +764,40 @@ namespace com.bemaservices.MinistrySafe
 
                     string recommendation = null;
                     string reportStatus = null; //Pass,Fail,Review
-                    switch ( backgroundCheck.Status )
+                    if ( BackgroundCheckStatuses.AWAITING_APPLICANT.Contains( backgroundCheck.Status ) )
                     {
-                        case "pending":
-                            recommendation = "Report Pending";
-                            break;
-                        case "clear":
-                            recommendation = "Candidate Pass";
-                            reportStatus = "Pass";
-                            break;
-                        case "consider":
-                            recommendation = "Candidate Review";
-                            reportStatus = "Review";
-                            break;
-                        case "ready":
-                            recommendation = "Candidate Review";
-                            reportStatus = "Review";
-                            break;
-                        case "suspended":
-                            recommendation = "Report Suspended";
-                            break;
-                        case "dispute":
-                            recommendation = "Report Disputed";
-                            break;
-                        case "InvitationCreated":
-                            recommendation = "Invitation Sent";
-                            break;
-                        case "InvitationCompleted":
-                            recommendation = "Invitation Completed";
-                            break;
-                        case "InvitationExpired":
-                            recommendation = "Invitation Expired";
-                            break;
-                        case "awaiting_applicant":
-                            recommendation = "Awaiting Applicant";
-                            break;
-                        case "complete":
-                            recommendation = "Candidate Review";
-                            reportStatus = "Review";
-                            break;
-                        case "cancelled":
-                            recommendation = "Cancelled";
-                            break;
+                        recommendation = "Awaiting Applicant";
+                    }
+                    else if ( BackgroundCheckStatuses.CANCELLED.Contains( backgroundCheck.Status ) )
+                    {
+                        recommendation = "Cancelled";
+                        reportStatus = "Cancelled";
+                    }
+                    else if ( BackgroundCheckStatuses.COMPLETED_NEEDS_REVIEW.Contains( backgroundCheck.Status ) )
+                    {
+                        recommendation = "Candidate Review";
+                        reportStatus = "Review";
+                    }
+                    else if ( BackgroundCheckStatuses.COMPLETED_CLEARED.Contains( backgroundCheck.Status ) )
+                    {
+                        recommendation = "Candidate Pass";
+                        reportStatus = "Pass";
+                    }
+                    else if ( BackgroundCheckStatuses.DISPUTED.Contains( backgroundCheck.Status ) )
+                    {
+                        recommendation = "Report Disputed";
+                    }
+                    else if ( BackgroundCheckStatuses.ERROR.Contains( backgroundCheck.Status ) )
+                    {
+                        recommendation = "Error";
+                    }
+                    else if ( BackgroundCheckStatuses.PROCESSING.Contains( backgroundCheck.Status ) )
+                    {
+                        recommendation = "Report Processing";
+                    }
+                    else if ( BackgroundCheckStatuses.SUBMITTED.Contains( backgroundCheck.Status ) )
+                    {
+                        recommendation = "Submitted";
                     }
 
                     LogMessageToDebuggingInteraction( interactionId,
@@ -704,6 +819,13 @@ namespace com.bemaservices.MinistrySafe
                     if ( workflow != null )
                     {
                         LogMessageToDebuggingInteraction( interactionId, String.Format( "Found Matching Workflow Id: {0}.", workflow.Id ) );
+
+                        // Check if the workflow is completed and we should relaunch
+                        if ( relaunchCompletedWorkflows && workflow.CompletedDateTime.HasValue && workflowTypeCache != null )
+                        {
+                            LogMessageToDebuggingInteraction( interactionId, String.Format( "Existing Workflow Id: {0} is completed (CompletedDateTime: {1}). Relaunching new workflow.", workflow.Id, workflow.CompletedDateTime ) );
+                            workflow = null; // Clear so a new one will be created below
+                        }
                     }
 
                     if ( workflow == null && workflowTypeCache != null )
@@ -743,6 +865,21 @@ namespace com.bemaservices.MinistrySafe
                     , ex ), null );
                 LogMessageToDebuggingInteraction( interactionId, "An Error has occurred. See the exception log for more details." );
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// Sets the workflow RequestStatus attribute.
+        /// </summary>
+        /// <param name="workflow">The workflow.</param>
+        /// <param name="rockContext">The rock context.</param>
+        /// <param name="requestStatus">The request status.</param>
+        private void UpdateWorkflowApplicantInterfaceUrl( Rock.Model.Workflow workflow, RockContext rockContext, string applicantInterfaceUrl )
+        {
+            if ( SaveAttributeValue( workflow, "ApplicantInterfaceUrl", applicantInterfaceUrl,
+                FieldTypeCache.Get( Rock.SystemGuid.FieldType.TEXT.AsGuid() ), rockContext, null ) )
+            {
+                rockContext.SaveChanges();
             }
         }
 
@@ -798,7 +935,13 @@ namespace com.bemaservices.MinistrySafe
             var defaultPackageResponseList = new List<PackageResponse>();
             var packageResponseList = new List<PackageResponse>();
 
-            for ( var level = 1; level <= 7; level++ )
+            List<int> availableLevels;
+            if ( !MinistrySafeApiUtility.GetAvailableLevels( out availableLevels, errorMessages ) )
+            {
+                availableLevels = new List<int>();
+            }
+
+            foreach ( var level in availableLevels )
             {
                 var packageResponse = new PackageResponse();
                 packageResponse.Name = String.Format( "Search Level {0}", level.ToWords().ToUpper() );
@@ -806,19 +949,19 @@ namespace com.bemaservices.MinistrySafe
                 defaultPackageResponseList.Add( packageResponse );
             }
 
-            Dictionary<string, DefinedValue> packages;
+            Dictionary<string, List<DefinedValue>> groupedPackageKeys;
             using ( var rockContext = new RockContext() )
             {
                 var definedType = DefinedTypeCache.Get( Rock.SystemGuid.DefinedType.BACKGROUND_CHECK_TYPES.AsGuid() );
 
                 DefinedValueService definedValueService = new DefinedValueService( rockContext );
-                packages = definedValueService
+                groupedPackageKeys = definedValueService
                     .GetByDefinedTypeGuid( Rock.SystemGuid.DefinedType.BACKGROUND_CHECK_TYPES.AsGuid() )
                     .Where( v => v.ForeignId == 4 )
                     .ToList()
                     .Select( v => { v.LoadAttributes( rockContext ); return v; } ) // v => v.Value.Substring( MinistrySafeConstants.TYPENAME_PREFIX.Length ) )
                     .GroupBy( v => v.GetAttributeValue( "MinistrySafePackageName" ).ToString() )
-                    .ToDictionary( v => v.Key, v => v.First() );
+                    .ToDictionary( v => v.Key, v => v.ToList() );
 
                 var userTypes = definedValueService
                      .GetByDefinedTypeGuid( "559E79C6-2EAB-4A0D-A16F-59D9B63F002F".AsGuid() )
@@ -827,7 +970,7 @@ namespace com.bemaservices.MinistrySafe
                 foreach ( var packageResponse in customPackageResponseList )
                 {
                     string packageName = packageResponse.Name;
-                    if ( !packages.ContainsKey( packageName ) )
+                    if ( !groupedPackageKeys.ContainsKey( packageName ) )
                     {
                         AddPackage( rockContext, definedType, definedValueService, packageResponse, null );
                     }
@@ -838,7 +981,7 @@ namespace com.bemaservices.MinistrySafe
                 foreach ( var packageResponse in defaultPackageResponseList )
                 {
                     string packageName = packageResponse.Name;
-                    if ( !packages.ContainsKey( packageName ) )
+                    if ( !groupedPackageKeys.ContainsKey( packageName ) )
                     {
                         foreach ( var userType in userTypes )
                         {
@@ -850,9 +993,13 @@ namespace com.bemaservices.MinistrySafe
                 }
 
                 var packageRestResponseNames = packageResponseList.Select( pr => pr.Name );
-                foreach ( var package in packages )
+                foreach ( var groupedPackageKey in groupedPackageKeys )
                 {
-                    package.Value.IsActive = packageRestResponseNames.Contains( package.Key );
+                    var isPackageActive = packageRestResponseNames.Contains( groupedPackageKey.Key );
+                    foreach ( var package in groupedPackageKey.Value )
+                    {
+                        package.IsActive = isPackageActive;
+                    }
                 }
 
                 rockContext.SaveChanges();
@@ -942,6 +1089,11 @@ namespace com.bemaservices.MinistrySafe
             if ( userTypeDefinedValue != null )
             {
                 rawUserType = userTypeDefinedValue.Value;
+            }
+
+            if ( rawUserType == null )
+            {
+                return false;
             }
 
             var formattedUserType = rawUserType.ToLower().Trim();
@@ -1037,62 +1189,150 @@ namespace com.bemaservices.MinistrySafe
         /// <returns><c>true</c> if XXXX, <c>false</c> otherwise.</returns>
         public static bool UpdateSurveyTypes( List<string> errorMessages )
         {
-            List<string> surveyTypeResponseList;
+            List<SurveyCodeResponse> surveyCodeResponseList;
 
-            if ( !MinistrySafeApiUtility.GetSurveyTypes( out surveyTypeResponseList, errorMessages ) )
+            if ( !MinistrySafeApiUtility.GetSurveyCodes( out surveyCodeResponseList, errorMessages ) )
             {
                 //return false;
             }
 
-            if ( surveyTypeResponseList == null )
+            if ( surveyCodeResponseList == null )
             {
-                surveyTypeResponseList = new List<string>();
+                surveyCodeResponseList = new List<SurveyCodeResponse>();
             }
 
-            List<DefinedValue> surveyTypes;
+
             using ( var rockContext = new RockContext() )
             {
-                var definedType = DefinedTypeCache.Get( MinistrySafeSystemGuid.MINISTRYSAFE_SURVEY_TYPES.AsGuid() );
+                // Update Step Types
 
-                DefinedValueService definedValueService = new DefinedValueService( rockContext );
-                surveyTypes = definedValueService
-                    .GetByDefinedTypeGuid( definedType.Guid )
-                    //.Where( v => v.ForeignId == 4 )
-                    .ToList();
-                var surveyTypeNames = surveyTypes.Select( dv => dv.Value ).ToList();
+                var stepTypeMapping = new Dictionary<string, Guid>();
+                var stepProgram = StepProgramCache.Get( MinistrySafeSystemGuid.MINISTRYSAFE_TRAINING_PROGRAM.AsGuid() );
 
-                foreach ( var surveyTypeResponse in surveyTypeResponseList )
+                if ( stepProgram == null )
                 {
-                    if ( !surveyTypeNames.Contains( surveyTypeResponse ) )
-                    {
-                        DefinedValue definedValue = null;
+                    errorMessages.Add( "MinistrySafe Training Step Program not found. Please ensure the MinistrySafe migrations have run." );
+                    return false;
+                }
 
+                var stepTypeService = new StepTypeService( rockContext );
+                var stepProgramGuid = stepProgram.Guid;
+                var stepTypeList = stepTypeService.Queryable().Where( st => st.StepProgram.Guid == stepProgramGuid ).ToList();
+
+                // First, mark all existing codes as inactive
+                foreach ( var stepType in stepTypeList )
+                {
+                    stepType.IsActive = false;
+                }
+
+                foreach ( var surveyCodeResponse in surveyCodeResponseList )
+                {
+                    var stepType = stepTypeList
+                        .Where( st => st.Name == surveyCodeResponse.Name )
+                        .FirstOrDefault();
+                    if ( stepType == null )
+                    {
+                        stepType = new StepType()
+                        {
+                            IsActive = true,
+                            StepProgramId = stepProgram.Id,
+                            ForeignId = 4,
+                            Name = surveyCodeResponse.Name
+                        };
+
+                        stepTypeService.Add( stepType );
+                        rockContext.SaveChanges();
+                    }
+
+                    stepType.IsActive = true;
+                    stepType.ForeignId = 4;
+                    stepType.Description = surveyCodeResponse.Description;
+
+                    stepType.LoadAttributes( rockContext );
+
+                    stepType.SetAttributeValue( "Code", surveyCodeResponse.Code );
+                    stepType.SetAttributeValue( "Price", surveyCodeResponse.Price );
+                    stepType.SetAttributeValue( "Type", surveyCodeResponse.Type );
+
+                    stepType.SaveAttributeValues( rockContext );
+
+                    // Add Score attribute to steps of this step type if it doesn't exist
+                    var stepEntityTypeId = EntityTypeCache.Get( typeof( Step ) ).Id;
+                    var attributeService = new AttributeService( rockContext );
+                    var scoreAttribute = attributeService
+                        .GetByEntityTypeQualifier( stepEntityTypeId, "StepTypeId", stepType.Id.ToString(), true )
+                        .FirstOrDefault( a => a.Key == "Score" );
+
+                    if ( scoreAttribute == null )
+                    {
+                        scoreAttribute = new Rock.Model.Attribute
+                        {
+                            EntityTypeId = stepEntityTypeId,
+                            EntityTypeQualifierColumn = "StepTypeId",
+                            EntityTypeQualifierValue = stepType.Id.ToString(),
+                            Key = "Score",
+                            Name = "Score",
+                            FieldTypeId = FieldTypeCache.Get( Rock.SystemGuid.FieldType.INTEGER.AsGuid() ).Id,
+                            IsRequired = false,
+                            Order = 0
+                        };
+                        attributeService.Add( scoreAttribute );
+                        rockContext.SaveChanges();
+                    }
+
+                    stepTypeMapping.Add( surveyCodeResponse.Code, stepType.Guid );
+                }
+
+                // Update Defined Values
+
+                var definedType = DefinedTypeCache.Get( MinistrySafeSystemGuid.MINISTRYSAFE_SURVEY_TYPES.AsGuid() );
+                DefinedValueService definedValueService = new DefinedValueService( rockContext );
+                var definedValueList = definedValueService
+                    .GetByDefinedTypeGuid( definedType.Guid )
+                    .ToList();
+
+                // First, mark all existing codes as inactive
+                foreach ( var definedValue in definedValueList )
+                {
+                    definedValue.IsActive = false;
+                }
+
+                foreach ( var surveyCodeResponse in surveyCodeResponseList )
+                {
+                    var definedValue = definedValueList
+                        .Where( dv => dv.Value == surveyCodeResponse.Name )
+                        .FirstOrDefault();
+                    if ( definedValue == null )
+                    {
                         definedValue = new DefinedValue()
                         {
                             IsActive = true,
                             DefinedTypeId = definedType.Id,
                             ForeignId = 4,
-                            Value = surveyTypeResponse,
-                            Description = surveyTypeResponse
+                            Value = surveyCodeResponse.Name
                         };
 
                         definedValueService.Add( definedValue );
-
                         rockContext.SaveChanges();
                     }
-                }
 
-                foreach ( var surveyType in surveyTypes )
-                {
-                    if ( surveyTypeResponseList.Contains( surveyType.Value ) )
+                    definedValue.IsActive = true;
+                    definedValue.ForeignId = 4;
+                    definedValue.Description = surveyCodeResponse.Description;
+
+                    definedValue.LoadAttributes( rockContext );
+
+                    definedValue.SetAttributeValue( "Code", surveyCodeResponse.Code );
+                    definedValue.SetAttributeValue( "Price", surveyCodeResponse.Price );
+                    definedValue.SetAttributeValue( "Type", surveyCodeResponse.Type );
+
+                    var stepTypeGuid = stepTypeMapping.GetValueOrNull( surveyCodeResponse.Code );
+                    if ( stepTypeGuid.HasValue )
                     {
-                        surveyType.IsActive = true;
-                        surveyType.ForeignId = 4;
+                        definedValue.SetAttributeValue( "StepType", stepTypeGuid.ToString() );
                     }
-                    else
-                    {
-                        surveyType.IsActive = false;
-                    }
+
+                    definedValue.SaveAttributeValues( rockContext );
                 }
 
                 rockContext.SaveChanges();
@@ -1206,14 +1446,16 @@ namespace com.bemaservices.MinistrySafe
         /// <param name="requestId">The request identifier.</param>
         /// <param name="errorMessages">The error messages.</param>
         /// <returns>True/False value of whether the request was successfully sent or not.</returns>
-        public static bool CreateBackgroundCheck( string userId, string level, string packageCode, string userType, bool? childServing, bool? over13, string salaryRange, out string requestId, List<string> errorMessages )
+        public static bool CreateBackgroundCheck( string userId, string level, string packageCode, string userType, bool? childServing, bool? over13, string salaryRange, out string requestId, out string applicantInterfaceUrl, List<string> errorMessages )
         {
             requestId = null;
+            applicantInterfaceUrl = null;
             BackgroundCheckResponse backgroundCheckResponse;
             if ( MinistrySafeApiUtility.CreateBackgroundCheck( userId, level, packageCode, userType, childServing, over13, salaryRange, out backgroundCheckResponse, errorMessages ) )
             {
                 userId = backgroundCheckResponse.UserId.ToString();
                 requestId = backgroundCheckResponse.Id;
+                applicantInterfaceUrl = backgroundCheckResponse.ApplicantInterfaceUrl;
                 return true;
             }
 
@@ -1225,10 +1467,11 @@ namespace com.bemaservices.MinistrySafe
         /// </summary>
         /// <param name="dateRange">The date range.</param>
         /// <param name="workflowType">Type of the workflow.</param>
+        /// <param name="relaunchCompletedWorkflows">if set to <c>true</c>, launch a new workflow if the existing workflow has already completed.</param>
         /// <param name="backgroundChecksProcessed">The background checks processed.</param>
         /// <param name="errorMessages">The error messages.</param>
         /// <returns><c>true</c> if XXXX, <c>false</c> otherwise.</returns>
-        internal bool ImportBackgroundChecks( DateRange dateRange, WorkflowTypeCache workflowType, out int backgroundChecksProcessed, out List<string> errorMessages )
+        internal bool ImportBackgroundChecks( DateRange dateRange, WorkflowTypeCache workflowType, bool relaunchCompletedWorkflows, out int backgroundChecksProcessed, out List<string> errorMessages )
         {
             var startDate = dateRange.Start;
             var endDate = dateRange.End;
@@ -1261,7 +1504,7 @@ namespace com.bemaservices.MinistrySafe
                 LogMessageToDebuggingInteraction(
                     interactionId,
                     String.Format(
-                        "Received Api Data </br> {0}</br></br>",
+                        "Received Api Data: {0}",
                         getAllBackgroundCheckResponses.ToJson()
                         )
                     );
@@ -1288,9 +1531,12 @@ namespace com.bemaservices.MinistrySafe
                         var completionDate = getAllBackgroundCheckResponse.CompleteDate.AsDateTime();
                         var orderDate = getAllBackgroundCheckResponse.OrderDate.AsDateTime();
                         var tazworkFlagged = getAllBackgroundCheckResponse.TazworkFlagged;
-                        if ( completionDate.HasValue || getAllBackgroundCheckResponse.Status == "complete" )
+                        if ( completionDate.HasValue ||
+                            BackgroundCheckStatuses.COMPLETED_NEEDS_REVIEW.Contains( status ) ||
+                            BackgroundCheckStatuses.COMPLETED_CLEARED.Contains( status ) ||
+                            BackgroundCheckStatuses.CANCELLED.Contains( status ) )
                         {
-                            if ( UpdateBackgroundCheck( requestId, null, resultsUrl, userId, level, customPackageCode, status, completionDate, orderDate, tazworkFlagged, workflowType ) )
+                            if ( UpdateBackgroundCheck( requestId, null, resultsUrl, userId, level, customPackageCode, status, completionDate, orderDate, tazworkFlagged, workflowType, relaunchCompletedWorkflows, interactionId ) )
                             {
                                 backgroundChecksProcessed++;
                             }
@@ -1407,8 +1653,16 @@ namespace com.bemaservices.MinistrySafe
                         return true;
                     }
 
-                    string surveyTypeName;
-                    if ( !GetSurveyTypeName( rockContext, workflow, surveyTypeAttribute, out surveyTypeName, errorMessages ) )
+                    if ( !EmailAddressFieldValidator.IsValid( person.Email ) )
+                    {
+                        errorMessages.Add( "Person does not have a valid email address." );
+                        UpdateWorkflowRequestStatus( workflow, rockContext, "FAIL" );
+                        UpdateWorkflowRequestMessage( workflow, rockContext, errorMessages.AsDelimited( ", " ) );
+                        return true;
+                    }
+
+                    string surveyTypeCode;
+                    if ( !GetSurveyTypeCode( rockContext, workflow, surveyTypeAttribute, out surveyTypeCode, errorMessages ) )
                     {
                         errorMessages.Add( "Unable to get Survey Type." );
                         UpdateWorkflowTrainingStatus( workflow, rockContext, "FAIL" );
@@ -1438,7 +1692,7 @@ namespace com.bemaservices.MinistrySafe
                         return true;
                     }
 
-                    if ( !AssignTraining( userId, surveyTypeName, errorMessages ) )
+                    if ( !AssignTraining( userId, surveyTypeCode, out directLoginUrl, errorMessages ) )
                     {
                         errorMessages.Add( "Unable to assign training." );
                         UpdateWorkflowTrainingStatus( workflow, rockContext, "FAIL" );
@@ -1463,7 +1717,7 @@ namespace com.bemaservices.MinistrySafe
 
                         ministrySafeUser.PersonAliasId = personAliasId.Value;
                         ministrySafeUser.ForeignId = 4;
-                        ministrySafeUser.SurveyCode = surveyTypeName;
+                        ministrySafeUser.SurveyCode = surveyTypeCode;
                         ministrySafeUser.UserType = userTypeName;
                         ministrySafeUser.RequestDate = RockDateTime.Now;
                         ministrySafeUser.DirectLoginUrl = directLoginUrl;
@@ -1474,6 +1728,98 @@ namespace com.bemaservices.MinistrySafe
                     UpdateWorkflowTrainingStatus( workflow, rockContext, "SUCCESS" );
 
                     if ( SaveAttributeValue( workflow, directLoginUrlAttribute.Key, directLoginUrl,
+                        FieldTypeCache.Get( Rock.SystemGuid.FieldType.TEXT.AsGuid() ), rockContext, null ) )
+                    {
+                        rockContext.SaveChanges();
+                    }
+
+                    if ( workflow.IsPersisted )
+                    {
+                        // Make sure the AttributeValues are saved to the database immediately because the MinistrySafe WebHook
+                        // (which might otherwise get called before they are saved by the workflow processing) needs to
+                        // have the correct attribute values.
+                        workflow.SaveAttributeValues( rockContext );
+                    }
+
+                    _lockObjects.TryRemove( workflow.Id, out _ ); // we no longer need that lock for this workflow
+                }
+
+                return true;
+
+            }
+            catch ( Exception ex )
+            {
+                Rock.Model.ExceptionLogService.LogException( ex, null );
+                errorMessages.Add( ex.Message );
+                UpdateWorkflowTrainingStatus( workflow, rockContext, "FAIL" );
+                return true;
+            }
+        }
+
+        public bool RefreshTraining( RockContext rockContext, Rock.Model.Workflow workflow,
+                 AttributeCache personAttribute, AttributeCache directLoginUrlAttribute,
+                 out List<string> errorMessages )
+        {
+            errorMessages = new List<string>();
+
+            try
+            {
+                // Check to make sure workflow is not null
+                if ( workflow == null )
+                {
+                    errorMessages.Add( "The 'MinistrySafe' provider requires a valid workflow." );
+                    UpdateWorkflowTrainingStatus( workflow, rockContext, "FAIL" );
+                    return true;
+                }
+
+                // Lock the workflow until we're finished saving so the webhook can't start working on it.
+                var lockObject = _lockObjects.GetOrAdd( workflow.Id, new object() );
+                lock ( lockObject )
+                {
+                    Person person;
+                    int? personAliasId;
+                    if ( !GetPerson( rockContext, workflow, personAttribute, out person, out personAliasId, errorMessages ) )
+                    {
+                        errorMessages.Add( "Unable to get Person." );
+                        UpdateWorkflowTrainingStatus( workflow, rockContext, "FAIL" );
+                        return true;
+                    }
+
+                    UserResponse userResponse;
+                    if ( !MinistrySafeApiUtility.GetUser( workflow, person, personAliasId.Value, out userResponse, errorMessages ) )
+                    {
+                        errorMessages.Add( "Unable to get User." );
+                        UpdateWorkflowTrainingStatus( workflow, rockContext, "FAIL" );
+                        return true;
+                    }
+
+                    string trainingLink;
+                    if ( !RefreshTraining( userResponse.Id, out trainingLink, errorMessages ) )
+                    {
+                        errorMessages.Add( "Unable to refresh training link." );
+                        UpdateWorkflowTrainingStatus( workflow, rockContext, "FAIL" );
+                        return true;
+                    }
+
+                    using ( var newRockContext = new RockContext() )
+                    {
+                        var ministrySafeUserService = new MinistrySafeUserService( newRockContext );
+                        var ministrySafeUser = ministrySafeUserService.Queryable()
+                                .Where( c =>
+                                    c.WorkflowId.HasValue &&
+                                    c.WorkflowId.Value == workflow.Id )
+                                .FirstOrDefault();
+
+                        if ( ministrySafeUser != null )
+                        {
+                            ministrySafeUser.DirectLoginUrl = trainingLink;
+                            newRockContext.SaveChanges();
+                        }
+                    }
+
+                    UpdateWorkflowTrainingStatus( workflow, rockContext, "SUCCESS" );
+
+                    if ( SaveAttributeValue( workflow, directLoginUrlAttribute.Key, trainingLink,
                         FieldTypeCache.Get( Rock.SystemGuid.FieldType.TEXT.AsGuid() ), rockContext, null ) )
                     {
                         rockContext.SaveChanges();
@@ -1576,17 +1922,60 @@ namespace com.bemaservices.MinistrySafe
                         }
                     }
 
-                    // Set the training type if blank
+                    // Set the Step Type if blank
+                    StepType stepType = null;
+                    if ( workflow.GetAttributeValue( "StepType" ).IsNullOrWhiteSpace() && surveyCode.IsNotNullOrWhiteSpace() )
+                    {
+                        var stepProgram = StepProgramCache.Get( MinistrySafeSystemGuid.MINISTRYSAFE_TRAINING_PROGRAM.AsGuid() );
+                        if ( stepProgram != null )
+                        {
+                            var stepTypeService = new StepTypeService( rockContext );
+                            stepType = stepTypeService.Queryable()
+                                .Where( st => st.StepProgram.Guid == stepProgram.Guid )
+                                .WhereAttributeValue( rockContext, "Code", surveyCode )
+                                .FirstOrDefault();
+                            if ( stepType != null )
+                            {
+                                var rawValue = string.Format( "{0}|{1}", stepProgram.Guid, stepType.Guid );
+                                SaveAttributeValue( workflow, "StepType", rawValue,
+                                        FieldTypeCache.Get( Rock.SystemGuid.FieldType.STEP_PROGRAM_STEP_TYPE.AsGuid() ), rockContext );
+                            }
+                        }
+                    }
+
+                    // Set the legacy training type attribute if blank
                     if ( workflow.GetAttributeValue( "SurveyType" ).IsNullOrWhiteSpace() && surveyCode.IsNotNullOrWhiteSpace() )
                     {
-                        var definedType = DefinedTypeCache.Get( "95EF81D2-C192-4B9E-A7A3-5E1E90BDA3CE".AsGuid() );
-                        foreach ( var rockPackage in definedType.DefinedValues )
+                        var definedType = DefinedTypeCache.Get( MinistrySafeSystemGuid.MINISTRYSAFE_SURVEY_TYPES.AsGuid() );
+                        DefinedValueCache matchingValue = null;
+                        if ( definedType != null )
                         {
-                            if ( rockPackage.Value == surveyCode )
+                            foreach ( var definedValue in definedType.DefinedValues )
                             {
-                                SaveAttributeValue( workflow, "SurveyType", rockPackage.Guid.ToString(),
-                                    FieldTypeCache.Get( Rock.SystemGuid.FieldType.DEFINED_VALUE.AsGuid() ), rockContext );
+                                // First, check for a matching Step Type attribute. This section will overwrite
+                                // anything set by the following section, and will additionally exit out of the loop.
+                                var stepTypeGuid = definedValue.GetAttributeValue( "StepType" ).AsGuidOrNull();
+                                if ( stepTypeGuid != null &&
+                                    stepType != null &&
+                                    stepType.Guid == stepTypeGuid )
+                                {
+                                    matchingValue = definedValue;
+                                    break;
+                                }
+
+                                // If there's no matching step type, check the legacy Code attribute on the defined value 
+                                var definedValueCode = definedValue.GetAttributeValue( "Code" );
+                                if ( definedValueCode == surveyCode )
+                                {
+                                    matchingValue = definedValue;
+                                }
                             }
+                        }
+
+                        if ( matchingValue != null )
+                        {
+                            SaveAttributeValue( workflow, "SurveyType", matchingValue.Guid.ToString(),
+                                        FieldTypeCache.Get( Rock.SystemGuid.FieldType.DEFINED_VALUE.AsGuid() ), rockContext );
                         }
                     }
 
@@ -1617,10 +2006,11 @@ namespace com.bemaservices.MinistrySafe
         /// </summary>
         /// <param name="dateRange">The date range.</param>
         /// <param name="workflowType">Type of the workflow.</param>
+        /// <param name="relaunchCompletedWorkflows">if set to <c>true</c>, launch a new workflow if the existing workflow has already completed.</param>
         /// <param name="trainingsProcessed">The trainings processed.</param>
         /// <param name="errorMessages">The error messages.</param>
         /// <returns><c>true</c> if XXXX, <c>false</c> otherwise.</returns>
-        internal bool ImportTrainings( DateRange dateRange, WorkflowTypeCache workflowType, out int trainingsProcessed, out List<string> errorMessages )
+        internal bool ImportTrainings( DateRange dateRange, WorkflowTypeCache workflowType, bool relaunchCompletedWorkflows, out int trainingsProcessed, out List<string> errorMessages )
         {
             var startDate = dateRange.Start;
             var endDate = dateRange.End;
@@ -1653,7 +2043,7 @@ namespace com.bemaservices.MinistrySafe
                 LogMessageToDebuggingInteraction(
                     interactionId,
                     String.Format(
-                        "Received Api Data </br> {0}</br></br>",
+                        "Received Api Data: {0}",
                         getAllTrainingResponses.ToJson()
                         )
                     );
@@ -1679,7 +2069,7 @@ namespace com.bemaservices.MinistrySafe
                         var createdDateTime = getAllTrainingResponse.CreatedDateTime;
                         if ( completedDateTime.HasValue )
                         {
-                            if ( UpdateTraining( externalId, userId, score, surveyCode, completedDateTime.Value, createdDateTime, workflowType, interactionId ) )
+                            if ( UpdateTraining( externalId, userId, score, surveyCode, completedDateTime.Value, createdDateTime, workflowType, relaunchCompletedWorkflows, interactionId ) )
                             {
                                 trainingsProcessed++;
                             }
@@ -1706,19 +2096,112 @@ namespace com.bemaservices.MinistrySafe
         }
 
         /// <summary>
-        /// Updates the user and workflow values.
+        /// Updates the user and workflow values for a training webhook.
         /// </summary>
+        /// <remarks>
+        /// The webhook is only used as a trigger. The posted body is not trusted, because the webhook can be
+        /// reached without authentication: the MinistrySafe user is re-read from the API, the training must be
+        /// complete there, and the completion date and external id written to Rock come from that API response.
+        /// The score and survey code are taken from the webhook; neither can mark an incomplete training as
+        /// complete or apply a training to a different person.
+        /// </remarks>
         /// <param name="trainingWebhook">The training webhook.</param>
+        /// <param name="interactionId">The debugging interaction identifier.</param>
         /// <returns>True/False value of whether the request was successfully sent or not.</returns>
-        private static bool UpdateTrainingFromWebhook( TrainingWebhook trainingWebhook )
+        private static bool UpdateTrainingFromWebhook( TrainingWebhook trainingWebhook, int? interactionId = null )
         {
-            var externalId = trainingWebhook.ExternalId;
+            // MinistrySafe ids are numeric; anything else is not a real user and must not reach the API path.
             var userId = trainingWebhook.UserId;
-            var score = trainingWebhook.Score;
-            var completedDateTime = trainingWebhook.CompleteDateTime;
-            var surveyCode = trainingWebhook.SurveyCode;
+            if ( !IsNumericMinistrySafeId( userId ) )
+            {
+                LogMessageToDebuggingInteraction( interactionId, "Webhook did not contain a valid user id. Skipping." );
+                return false;
+            }
 
-            return UpdateTraining( externalId, userId, score, surveyCode, completedDateTime, null, null );
+            // Re-read the user from MinistrySafe so the posted values are never trusted.
+            UserResponse userResponse;
+            var errorMessages = new List<string>();
+            if ( !MinistrySafeApiUtility.GetUser( userId, out userResponse, errorMessages ) )
+            {
+                LogErrors( errorMessages );
+                LogMessageToDebuggingInteraction( interactionId, "Could not verify the training with MinistrySafe. See the exception log for more details." );
+                return false;
+            }
+
+            // Only record a training that MinistrySafe itself reports as complete.
+            var completedDateTime = userResponse.CompletedDateTime.AsDateTime();
+            if ( !completedDateTime.HasValue )
+            {
+                LogMessageToDebuggingInteraction( interactionId, "MinistrySafe does not report a completed training for this user. Skipping." );
+                return false;
+            }
+
+            LogMessageToDebuggingInteraction( interactionId, "Loaded Training Properties from the MinistrySafe API." );
+
+            // Use the same external id fallback as the training import job.
+            var externalId = userResponse.PersonAliasId ?? userResponse.EmployeeId;
+
+            return UpdateTraining( externalId, userId, trainingWebhook.Score, trainingWebhook.SurveyCode, completedDateTime.Value, null, null, false, interactionId );
+        }
+
+        /// <summary>
+        /// Gets the completion date to save for a background check webhook.
+        /// </summary>
+        /// <remarks>
+        /// MinistrySafe's background check API doesn't return a completion date, so the webhook's date is the only
+        /// real one. It is used only when MinistrySafe itself reports the check as completed, and only when it falls
+        /// between the check's order date and now, so a forged post can't date a check outside that range. Without
+        /// it, UpdateBackgroundCheck falls back to the order date, as the import job does.
+        /// </remarks>
+        /// <param name="backgroundCheckResponse">The background check, as the MinistrySafe API returned it.</param>
+        /// <param name="backgroundCheckWebhook">The posted webhook.</param>
+        /// <param name="interactionId">The debugging interaction identifier.</param>
+        /// <returns>The completion date, or <c>null</c> if there is no date that can be trusted.</returns>
+        private static DateTime? GetVerifiedCompletionDate( BackgroundCheckResponse backgroundCheckResponse, BackgroundCheckWebhook backgroundCheckWebhook, int? interactionId )
+        {
+            var apiCompletionDate = backgroundCheckResponse.CompleteDate.AsDateTime();
+            if ( apiCompletionDate.HasValue )
+            {
+                return apiCompletionDate;
+            }
+
+            var postedCompletionDate = backgroundCheckWebhook.CompleteDate.AsDateTime();
+            if ( !postedCompletionDate.HasValue )
+            {
+                return null;
+            }
+
+            var isCompleted = BackgroundCheckStatuses.COMPLETED_NEEDS_REVIEW.Contains( backgroundCheckResponse.Status ) ||
+                BackgroundCheckStatuses.COMPLETED_CLEARED.Contains( backgroundCheckResponse.Status );
+            if ( !isCompleted )
+            {
+                LogMessageToDebuggingInteraction( interactionId, "MinistrySafe does not report this background check as completed. Ignoring the posted completion date." );
+                return null;
+            }
+
+            // A day of leeway allows for MinistrySafe's time zone differing from Rock's.
+            var orderDate = backgroundCheckResponse.OrderDate.AsDateTime();
+            if ( ( orderDate.HasValue && postedCompletionDate.Value < orderDate.Value ) || postedCompletionDate.Value > RockDateTime.Now.AddDays( 1 ) )
+            {
+                LogMessageToDebuggingInteraction( interactionId, "The posted completion date is before the check's order date or in the future. Ignoring it." );
+                return null;
+            }
+
+            return postedCompletionDate;
+        }
+
+        /// <summary>
+        /// Determines whether a webhook-supplied MinistrySafe id is a plain positive number.
+        /// </summary>
+        /// <remarks>
+        /// Webhook ids are concatenated into MinistrySafe API paths, so anything other than digits is rejected
+        /// before an API request is built.
+        /// </remarks>
+        /// <param name="id">The id from the webhook body.</param>
+        /// <returns><c>true</c> if the id contains only digits; otherwise <c>false</c>.</returns>
+        private static bool IsNumericMinistrySafeId( string id )
+        {
+            return id.IsNotNullOrWhiteSpace() && id.All( char.IsDigit );
         }
 
         /// <summary>
@@ -1731,20 +2214,49 @@ namespace com.bemaservices.MinistrySafe
         /// <param name="completedDateTime">The completed date time.</param>
         /// <param name="createdDateTime">The created date time.</param>
         /// <param name="workflowTypeCache">The workflow type cache.</param>
+        /// <param name="relaunchCompletedWorkflows">if set to <c>true</c>, launch a new workflow if the existing workflow has already completed.</param>
+        /// <param name="interactionId">The interaction identifier.</param>
         /// <returns><c>true</c> if XXXX, <c>false</c> otherwise.</returns>
-        private static bool UpdateTraining( string externalId, string userId, int? score, string surveyCode, DateTime completedDateTime, DateTime? createdDateTime, WorkflowTypeCache workflowTypeCache = null, int? interactionId = null )
+        private static bool UpdateTraining( string externalId, string userId, int? score, string surveyCode, DateTime completedDateTime, DateTime? createdDateTime, WorkflowTypeCache workflowTypeCache = null, bool relaunchCompletedWorkflows = false, int? interactionId = null )
         {
             var rockContext = new RockContext();
             var errorMessages = new List<string>();
 
             LogMessageToDebuggingInteraction( interactionId, "Searching for PersonAliasId." );
-            if ( externalId.IsNullOrWhiteSpace() )
+            int? personAliasId = null;
+            int? workflowId = null;
+            if ( externalId.IsNotNullOrWhiteSpace() )
             {
-                externalId = FindRockPerson( userId, rockContext, errorMessages );
+                var numericExternalId = externalId.RemoveAllNonNumericCharacters().AsIntegerOrNull();
+
+                if ( numericExternalId != null )
+                {
+                    if ( externalId.Contains( "pa" ) )
+                    {
+                        var personAlias = new PersonAliasService( rockContext ).Get( numericExternalId.Value );
+                        if ( personAlias != null )
+                        {
+                            personAliasId = personAlias.Id;
+                        }
+                    }
+                    else
+                    {
+                        workflowId = numericExternalId;
+                    }
+                }
             }
 
-            var isExternalIdPersonAlias = externalId.Contains( "pa" );
-            var numericExternalId = externalId.RemoveAllNonNumericCharacters().AsIntegerOrNull();
+            if ( personAliasId == null )
+            {
+                personAliasId = FindRockPerson( userId, rockContext, errorMessages );
+            }
+
+            if ( personAliasId == null )
+            {
+                LogMessageToDebuggingInteraction( interactionId, string.Format( "Failed to find PersonAliasId for {0}. Skipping import.", externalId ) );
+                return false;
+            }
+
             LogMessageToDebuggingInteraction( interactionId, "Found PersonAliasId. Searching for Training." );
 
             var ministrySafeUserService = new MinistrySafeUserService( rockContext );
@@ -1752,8 +2264,8 @@ namespace com.bemaservices.MinistrySafe
                 .Queryable( "PersonAlias.Person" )
                 .Where( m =>
                         (
-                            ( !isExternalIdPersonAlias && m.WorkflowId == numericExternalId && m.ForeignId == 3 ) ||
-                            ( m.PersonAliasId == numericExternalId && ( m.ForeignId == 2 || m.ForeignId == 4 ) )
+                            ( workflowId != null && m.WorkflowId == workflowId && m.ForeignId == 3 ) ||
+                            ( personAliasId != null && m.PersonAliasId == personAliasId && ( m.ForeignId == 2 || m.ForeignId == 4 ) )
                         )
                     )
                 .OrderBy( m => m.CompletedDateTime.HasValue )
@@ -1826,7 +2338,7 @@ namespace com.bemaservices.MinistrySafe
 
                 var ministrySafeUser = new MinistrySafeUser();
                 ministrySafeUserService.Add( ministrySafeUser );
-                ministrySafeUser.PersonAliasId = numericExternalId.Value;
+                ministrySafeUser.PersonAliasId = personAliasId.Value;
                 ministrySafeUser.ForeignId = 4;
                 ministrySafeUser.SurveyCode = surveyCode;
                 ministrySafeUser.RequestDate = createdDateTime ?? RockDateTime.Now;
@@ -1859,6 +2371,13 @@ namespace com.bemaservices.MinistrySafe
                 if ( workflow != null )
                 {
                     LogMessageToDebuggingInteraction( interactionId, String.Format( "Found Matching Workflow Id: {0}.", workflow.Id ) );
+
+                    // Check if the workflow is completed and we should relaunch
+                    if ( relaunchCompletedWorkflows && workflow.CompletedDateTime.HasValue && workflowTypeCache != null )
+                    {
+                        LogMessageToDebuggingInteraction( interactionId, String.Format( "Existing Workflow Id: {0} is completed (CompletedDateTime: {1}). Relaunching new workflow.", workflow.Id, workflow.CompletedDateTime ) );
+                        workflow = null; // Clear so a new one will be created below
+                    }
                 }
 
                 if ( workflow == null && workflowTypeCache != null )
@@ -1892,7 +2411,7 @@ namespace com.bemaservices.MinistrySafe
         /// <param name="rockContext">The rock context.</param>
         /// <param name="errorMessages">The error messages.</param>
         /// <returns>System.String.</returns>
-        private static string FindRockPerson( string userId, RockContext rockContext, List<string> errorMessages )
+        private static int? FindRockPerson( string userId, RockContext rockContext, List<string> errorMessages )
         {
             var externalId = string.Empty;
             UserResponse userResponse = null;
@@ -1901,7 +2420,20 @@ namespace com.bemaservices.MinistrySafe
                 // Find Existing Match
                 if ( userResponse.PersonAliasId.IsNotNullOrWhiteSpace() )
                 {
-                    return userResponse.PersonAliasId;
+                    externalId = userResponse.PersonAliasId;
+                    var numericExternalId = externalId.RemoveAllNonNumericCharacters().AsIntegerOrNull();
+
+                    if ( numericExternalId != null )
+                    {
+                        if ( externalId.Contains( "pa" ) )
+                        {
+                            var personAlias = new PersonAliasService( rockContext ).Get( numericExternalId.Value );
+                            if ( personAlias != null )
+                            {
+                                return personAlias.Id;
+                            }
+                        }
+                    }
                 }
 
                 // Find Rock Match
@@ -1941,11 +2473,11 @@ namespace com.bemaservices.MinistrySafe
 
                 if ( person != null )
                 {
-                    externalId = string.Format( "pa{0}", person.PrimaryAliasId );
+                    return person.PrimaryAliasId;
                 }
             }
 
-            return externalId;
+            return null;
         }
 
         /// <summary>
@@ -1991,9 +2523,9 @@ namespace com.bemaservices.MinistrySafe
         /// <param name="packageName">Name of the package.</param>
         /// <param name="errorMessages">The error messages.</param>
         /// <returns>True/False value of whether the request was successfully sent or not.</returns>
-        private bool GetSurveyTypeName( RockContext rockContext, Rock.Model.Workflow workflow, AttributeCache surveyTypeAttribute, out string packageName, List<string> errorMessages )
+        private bool GetSurveyTypeCode( RockContext rockContext, Rock.Model.Workflow workflow, AttributeCache surveyTypeAttribute, out string surveyCode, List<string> errorMessages )
         {
-            packageName = null;
+            surveyCode = null;
             if ( surveyTypeAttribute == null )
             {
                 errorMessages.Add( "The 'MinistrySafe' provider requires a survey type." );
@@ -2014,7 +2546,14 @@ namespace com.bemaservices.MinistrySafe
                 return false;
             }
 
-            packageName = surveyTypeDefinedValue.Value;
+            surveyTypeDefinedValue.LoadAttributes();
+            surveyCode = surveyTypeDefinedValue.GetAttributeValue( "Code" );
+
+            if ( surveyCode.IsNullOrWhiteSpace() )
+            {
+                surveyCode = surveyTypeDefinedValue.Value;
+            }
+
             return true;
         }
 
@@ -2060,12 +2599,34 @@ namespace com.bemaservices.MinistrySafe
         /// <param name="surveyCode">The survey code.</param>
         /// <param name="errorMessages">The error messages.</param>
         /// <returns>True/False value of whether the request was successfully sent or not.</returns>
-        public static bool AssignTraining( string candidateId, string surveyCode, List<string> errorMessages )
+        public static bool AssignTraining( string candidateId, string surveyCode, out string directLoginUrl, List<string> errorMessages )
         {
+            directLoginUrl = null;
             TrainingResponse assignTrainingResponse;
             if ( MinistrySafeApiUtility.AssignTraining( candidateId, surveyCode, out assignTrainingResponse, errorMessages ) )
             {
                 candidateId = assignTrainingResponse.Id;
+                directLoginUrl = assignTrainingResponse.DirectLoginUrl;
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Creates the invitation.
+        /// </summary>
+        /// <param name="candidateId">The candidate identifier.</param>
+        /// <param name="surveyCode">The survey code.</param>
+        /// <param name="errorMessages">The error messages.</param>
+        /// <returns>True/False value of whether the request was successfully sent or not.</returns>
+        public static bool RefreshTraining( string candidateId, out string trainingLink, List<string> errorMessages )
+        {
+            trainingLink = null;
+            RefreshTrainingResponse refreshTrainingResponse;
+            if ( MinistrySafeApiUtility.RefreshTraining( candidateId, out refreshTrainingResponse, errorMessages ) )
+            {
+                trainingLink = refreshTrainingResponse.TrainingLink;
                 return true;
             }
 
@@ -2208,10 +2769,11 @@ namespace com.bemaservices.MinistrySafe
                     var interaction = interactionService.Get( interactionId.Value );
                     if ( interaction != null )
                     {
+                        // Messages can include posted webhook data, so they are encoded before they are stored (RSA-0115-003).
                         StringBuilder sb = new StringBuilder( interaction.InteractionData );
                         sb.AppendFormat( "</br>[{0}] {1}"
                                 , RockDateTime.Now.ToString()
-                                , logMessage
+                                , logMessage.EncodeHtml()
                             );
                         interaction.InteractionData = sb.ToString();
                         rockContext.SaveChanges();
@@ -2411,11 +2973,12 @@ namespace com.bemaservices.MinistrySafe
                 return false;
             }
 
+            // The body is capped so a large post can't bloat the interaction (RSA-0115-003).
             LogMessageToDebuggingInteraction(
                 interactionId,
                 String.Format(
-                    "Received Webhook Data </br> {0}</br></br>",
-                    postedData
+                    "Received Webhook Data: {0}",
+                    Rock.StringExtensions.Truncate( postedData, MaximumLoggedWebhookLength )
                     )
                 );
 
@@ -2432,7 +2995,7 @@ namespace com.bemaservices.MinistrySafe
             if ( trainingWebhook.CertificateUrl != null )
             {
                 responseMessage = "Valid Training Data Received";
-                return UpdateTrainingFromWebhook( trainingWebhook );
+                return UpdateTrainingFromWebhook( trainingWebhook, interactionId );
             }
 
             // Try casting as Background Check

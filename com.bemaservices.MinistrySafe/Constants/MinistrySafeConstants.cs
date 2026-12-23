@@ -60,7 +60,7 @@ namespace com.bemaservices.MinistrySafe.Constants
         /// <summary>
         /// The ministrysafe tags URL
         /// </summary>
-        public const string MINISTRYSAFE_SURVEY_TYPES_URL = "v2/survey_types";
+        public const string MINISTRYSAFE_SURVEY_CODES_URL = "v2/survey_codes";
 
         /// <summary>
         /// The ministrysafe trainings URL
@@ -71,6 +71,11 @@ namespace com.bemaservices.MinistrySafe.Constants
         /// The ministrysafe backgroundcheck URL
         /// </summary>
         public const string MINISTRYSAFE_BACKGROUNDCHECK_URL = "v2/background_checks";
+
+        /// <summary>
+        /// The ministrysafe available levels URL
+        /// </summary>
+        public const string MINISTRYSAFE_AVAILABLE_LEVELS_URL = "v2/background_checks/available_levels";
 
         /// <summary>
         /// The ministrysafe workflow type name
@@ -91,5 +96,15 @@ namespace com.bemaservices.MinistrySafe.Constants
         /// The ministrysafe attribute server URL
         /// </summary>
         public const string MINISTRYSAFE_ATTRIBUTE_SERVER_URL = "MinistrySafeServerUrl";
+
+        /// <summary>
+        /// The MinistrySafe webhook authentication username.
+        /// </summary>
+        public const string MINISTRYSAFE_ATTRIBUTE_WEBHOOK_USERNAME = "WebhookAuthenticationUsername";
+
+        /// <summary>
+        /// The MinistrySafe webhook authentication password.
+        /// </summary>
+        public const string MINISTRYSAFE_ATTRIBUTE_WEBHOOK_PASSWORD = "WebhookAuthenticationPassword";
     }
 }

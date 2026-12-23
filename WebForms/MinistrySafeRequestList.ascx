@@ -18,7 +18,7 @@
 
                         <Rock:Grid ID="gRequest" runat="server" AllowSorting="true" PersonIdField="PersonId">
                             <Columns>
-                                <Rock:RockBoundField DataField="Name" HeaderText="Name" SortExpression="Name" HtmlEncode="false" ItemStyle-HorizontalAlign="left" />
+                                <Rock:RockBoundField DataField="Name" HeaderText="Name" SortExpression="Name" ItemStyle-HorizontalAlign="left" />
                                 <Rock:DateField DataField="RequestDate" HeaderText="Requested" SortExpression="RequestDate" />
                                 <Rock:DateField DataField="ResponseDate" HeaderText="Completed" SortExpression="ResponseDate" />
                                 <Rock:LinkButtonField HeaderText="Report" Text="<i class='fa fa-file-pdf-o fa-lg'></i>" OnClick="gRequest_Data" HeaderStyle-CssClass="" ItemStyle-CssClass="" ColumnPriority="DesktopLarge" />

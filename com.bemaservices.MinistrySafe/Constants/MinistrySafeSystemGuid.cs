@@ -25,7 +25,7 @@ namespace com.bemaservices.MinistrySafe.Constants
         /// <summary>
         /// The checkr workflow type
         /// </summary>
-        public static readonly string MINISTRYSAFE_TRAINING_WORKFLOW_TYPE = "413C52C0-43BD-4524-B307-76CF95C9FA75";
+        public static readonly string MINISTRYSAFE_TRAINING_WORKFLOW_TYPE = "5876314A-FC4F-4A07-8CA0-A02DE26E55BE";
 
         /// <summary>
         /// The checkr workflow type
@@ -61,6 +61,8 @@ namespace com.bemaservices.MinistrySafe.Constants
         /// The checkr requestlist block
         /// </summary>
         public static readonly string MINISTRYSAFE_SURVEY_TYPES = "95EF81D2-C192-4B9E-A7A3-5E1E90BDA3CE";
+
+        public static readonly string MINISTRYSAFE_TRAINING_PROGRAM = "F821FE74-214A-4583-9ECB-FF7B6193F57F";
 
         /// <summary>
         /// The checkr requestlist block

@@ -1,0 +1,5 @@
+*.*
+!*.ascx
+!*.ascx.cs
+!.gitignore
+!Assets/**

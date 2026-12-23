@@ -268,11 +268,11 @@ namespace com.bemaservices.MinistrySafe.MinistrySafeApi
         /// <param name="getTagsResponse">The get tags response.</param>
         /// <param name="errorMessages">The error messages.</param>
         /// <returns><c>true</c> if XXXX, <c>false</c> otherwise.</returns>
-        internal static bool GetSurveyTypes( out List<string> getSurveyTypesResponse, List<string> errorMessages )
+        internal static bool GetSurveyCodes( out List<SurveyCodeResponse> getSurveyCodesResponse, List<string> errorMessages )
         {
-            getSurveyTypesResponse = null;
+            getSurveyCodesResponse = null;
             RestClient restClient = RestClient();
-            RestRequest restRequest = new RestRequest( MinistrySafeConstants.MINISTRYSAFE_SURVEY_TYPES_URL );
+            RestRequest restRequest = new RestRequest( MinistrySafeConstants.MINISTRYSAFE_SURVEY_CODES_URL );
             IRestResponse restResponse = restClient.Execute( restRequest );
 
             if ( restResponse.StatusCode == HttpStatusCode.Unauthorized )
@@ -283,14 +283,14 @@ namespace com.bemaservices.MinistrySafe.MinistrySafeApi
 
             if ( restResponse.StatusCode != HttpStatusCode.OK )
             {
-                errorMessages.Add( "Failed to get MinistrySafe Survey Types: " + restResponse.Content );
+                errorMessages.Add( "Failed to get MinistrySafe Survey Codes: " + restResponse.Content );
                 return false;
             }
 
-            getSurveyTypesResponse = JsonConvert.DeserializeObject<List<string>>( restResponse.Content );
-            if ( getSurveyTypesResponse == null )
+            getSurveyCodesResponse = JsonConvert.DeserializeObject<List<SurveyCodeResponse>>( restResponse.Content );
+            if ( getSurveyCodesResponse == null )
             {
-                errorMessages.Add( "Get Survey Types is not valid: " + restResponse.Content );
+                errorMessages.Add( "Get Survey Codes is not valid: " + restResponse.Content );
                 return false;
             }
 
@@ -480,6 +480,36 @@ namespace com.bemaservices.MinistrySafe.MinistrySafeApi
             if ( assignTrainingResponse == null )
             {
                 errorMessages.Add( "Assign Training Response is not valid: " + restResponse.Content );
+                return false;
+            }
+
+            return true;
+        }
+
+        internal static bool RefreshTraining( string candidateId, out RefreshTrainingResponse refreshTrainingResponse, List<string> errorMessages )
+        {
+            refreshTrainingResponse = null;
+            RestClient restClient = RestClient();
+            RestRequest restRequest = new RestRequest( String.Format( "{0}/{1}/refresh_training_link", MinistrySafeConstants.MINISTRYSAFE_USERS_URL, candidateId ), Method.POST );
+
+            IRestResponse restResponse = restClient.Execute( restRequest );
+
+            if ( restResponse.StatusCode == HttpStatusCode.Unauthorized )
+            {
+                errorMessages.Add( "Invalid MinistrySafe access token. To Re-authenticate go to Admin Tools > System Settings > MinistrySafe. Click edit to change your access token." );
+                return false;
+            }
+
+            if ( restResponse.StatusCode != HttpStatusCode.OK )
+            {
+                errorMessages.Add( "Failed to refresh MinistrySafe Training link: " + restResponse.Content );
+                return false;
+            }
+
+            refreshTrainingResponse = JsonConvert.DeserializeObject<RefreshTrainingResponse>( restResponse.Content );
+            if ( refreshTrainingResponse == null )
+            {
+                errorMessages.Add( "Refresh Training Response is not valid: " + restResponse.Content );
                 return false;
             }
 
@@ -822,6 +852,41 @@ namespace com.bemaservices.MinistrySafe.MinistrySafeApi
             if ( backgroundCheckResponse == null )
             {
                 errorMessages.Add( "Create Background Check is not valid: " + restResponse.Content );
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Gets the available background check levels for the organization.
+        /// </summary>
+        /// <param name="availableLevels">The available levels.</param>
+        /// <param name="errorMessages">The error messages.</param>
+        /// <returns><c>true</c> if the request was successful, <c>false</c> otherwise.</returns>
+        internal static bool GetAvailableLevels( out List<int> availableLevels, List<string> errorMessages )
+        {
+            availableLevels = null;
+            RestClient restClient = RestClient();
+            RestRequest restRequest = new RestRequest( MinistrySafeConstants.MINISTRYSAFE_AVAILABLE_LEVELS_URL );
+            IRestResponse restResponse = restClient.Execute( restRequest );
+
+            if ( restResponse.StatusCode == HttpStatusCode.Unauthorized )
+            {
+                errorMessages.Add( "Failed to authorize MinistrySafe. Please confirm your access token." );
+                return false;
+            }
+
+            if ( restResponse.StatusCode != HttpStatusCode.OK )
+            {
+                errorMessages.Add( "Failed to get MinistrySafe Available Levels: " + restResponse.Content );
+                return false;
+            }
+
+            availableLevels = JsonConvert.DeserializeObject<List<int>>( restResponse.Content );
+            if ( availableLevels == null )
+            {
+                errorMessages.Add( "Get Available Levels is not valid: " + restResponse.Content );
                 return false;
             }
 
